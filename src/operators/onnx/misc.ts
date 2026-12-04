@@ -1,4 +1,4 @@
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/
 // Miscellaneous ops: Resize, GatherElements, GatherND, ScatterElements, ScatterND,
 // ArgMax, ArgMin, CumSum, DepthToSpace, SpaceToDepth, Trilu, Min, Max, Mean,
 // Equal, Greater, GreaterOrEqual, Less, LessOrEqual, Not, LogicalAnd, LogicalOr, Xor
@@ -6,11 +6,32 @@
 import type { NodeIR } from '../../ir/graph.js';
 import type { CodeEmitter } from '../registry.js';
 import { registerOnnxOp, registerOnnxOps } from '../registry.js';
+import { emitConstant, emitUnsupported, staticShape } from './attention_helper.js';
 
 // resize_op_builder.cc
+// Axes resample2d operates on, inferred from the (up to 2) dims that change; supports NCHW and NHWC.
+function resample2dAxes(changed: number[]): number[] | null {
+  if (changed.length > 2) return null;
+  if (changed.length === 2) return changed;
+  if (changed.length === 1) return changed[0] < 3 ? [changed[0], changed[0] + 1] : [changed[0] - 1, changed[0]];
+  return [2, 3];
+}
+
 function emitResize(node: NodeIR, emitter: CodeEmitter): void {
   const input = emitter.ref(node.inputs[0]);
   const output = emitter.declare(node.outputs[0]);
+
+  const inputShapeAny = emitter.tensorShape(node.inputs[0]);
+  if (inputShapeAny && inputShapeAny.length !== 4) {
+    return emitUnsupported(node, emitter, `only 4D input is supported, got ${inputShapeAny.length}D`);
+  }
+  if (Number(node.attributes.antialias ?? 0) !== 0) return emitUnsupported(node, emitter, 'antialias is not supported');
+  if (Number(node.attributes.exclude_outside ?? 0) !== 0) return emitUnsupported(node, emitter, 'exclude_outside is not supported');
+  const keepAspect = String(node.attributes.keep_aspect_ratio_policy ?? 'stretch');
+  if (keepAspect !== 'stretch') return emitUnsupported(node, emitter, `keep_aspect_ratio_policy '${keepAspect}' is not supported`);
+  if (String(node.attributes.mode ?? 'nearest') !== 'nearest' && String(node.attributes.mode ?? 'nearest') !== 'linear') {
+    return emitUnsupported(node, emitter, `mode '${String(node.attributes.mode)}' is not supported`);
+  }
 
   const mode = (node.attributes.mode as string) ?? 'nearest';
   const opts: string[] = [];
@@ -43,9 +64,13 @@ function emitResize(node: NodeIR, emitter: CodeEmitter): void {
           opts.push(`sizes: [${sizesValues.join(', ')}]`);
           opts.push(`axes: [${axesAttr.join(', ')}]`);
         } else if (sizesValues.length === 4) {
-          // Opset 11-17: sizes has 4 elements [N, C, H, W], extract spatial dims
-          opts.push(`sizes: [${sizesValues[2]}, ${sizesValues[3]}]`);
-          opts.push(`axes: [2, 3]`);
+          // Opset 11-17: sizes has 4 elements; resample the (at most 2) dims that change
+          const inShape = staticShape(emitter, node.inputs[0]);
+          const changed = sizesValues.map((s, i) => (inShape && inShape[i] === s ? -1 : i)).filter((i) => i >= 0);
+          const axes = resample2dAxes(changed);
+          if (!axes) return emitUnsupported(node, emitter, 'resample2d can resize at most 2 axes');
+          opts.push(`sizes: [${sizesValues[axes[0]]}, ${sizesValues[axes[1]]}]`);
+          opts.push(`axes: [${axes.join(', ')}]`);
         } else {
           opts.push(`sizes: [${sizesValues.join(', ')}]`);
         }
@@ -96,8 +121,11 @@ function emitResize(node: NodeIR, emitter: CodeEmitter): void {
           opts.push(`scales: [${scalesValues.join(', ')}]`);
           opts.push(`axes: [${axesAttr.join(', ')}]`);
         } else if (scalesValues.length === 4) {
-          opts.push(`scales: [${scalesValues[2]}, ${scalesValues[3]}]`);
-          opts.push(`axes: [2, 3]`);
+          const changed = scalesValues.map((s, i) => (s === 1 ? -1 : i)).filter((i) => i >= 0);
+          const axes = resample2dAxes(changed);
+          if (!axes) return emitUnsupported(node, emitter, 'resample2d can resize at most 2 axes');
+          opts.push(`scales: [${scalesValues[axes[0]]}, ${scalesValues[axes[1]]}]`);
+          opts.push(`axes: [${axes.join(', ')}]`);
         } else {
           opts.push(`scales: [${scalesValues.join(', ')}]`);
         }
@@ -109,13 +137,7 @@ function emitResize(node: NodeIR, emitter: CodeEmitter): void {
     }
   }
 
-  const coordinateTransformMode = node.attributes.coordinate_transformation_mode as string | undefined;
-  if (coordinateTransformMode === 'align_corners') {
-    opts.push(`alignCorners: true`);
-  } else if (coordinateTransformMode === 'half_pixel') {
-    opts.push(`halfPixelCenters: true`);
-  }
-
+  // coordinate_transformation_mode is ignored like ORT: resample2d has no such option (half-pixel only).
   emitter.line(`const ${output} = builder.resample2d(${input}, { ${opts.join(', ')} });`);
 }
 
@@ -199,7 +221,7 @@ function emitCumSum(node: NodeIR, emitter: CodeEmitter): void {
 }
 
 // depthToSpace_op_builder.cc — DepthToSpace
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/depthToSpace_op_builder.cc
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/depthToSpace_op_builder.cc
 // WebNN does not have depthToSpace; ORT decomposes it into reshape → transpose → reshape.
 function emitDepthToSpace(node: NodeIR, emitter: CodeEmitter): void {
   const input = emitter.ref(node.inputs[0]);
@@ -256,8 +278,8 @@ function emitSpaceToDepth(node: NodeIR, emitter: CodeEmitter): void {
 
   // Reshape [b, c, h, w] → [b, c, h/bs, bs, w/bs, bs]
   const shape1 = `[${batch}, ${channels}, ${newH}, ${blocksize}, ${newW}, ${blocksize}]`;
-  // Transpose → [b, c, bs, bs, h/bs, w/bs]
-  const perm = `[0, 1, 3, 5, 2, 4]`;
+  // Transpose → [b, bs, bs, c, h/bs, w/bs] (ONNX SpaceToDepth output channel order is block-major)
+  const perm = `[0, 3, 5, 1, 2, 4]`;
   // Reshape → [b, c*bs*bs, h/bs, w/bs]
   const shape2 = `[${batch}, ${newC}, ${newH}, ${newW}]`;
 
@@ -344,7 +366,7 @@ function emitMinMaxMean(node: NodeIR, emitter: CodeEmitter): void {
 }
 
 // qdq_op_builder.cc — DequantizeLinear, QuantizeLinear
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/qdq_op_builder.cc
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/qdq_op_builder.cc
 // WebNN signature: builder.dequantizeLinear(input, scale, zeroPoint, options?)
 //                  builder.quantizeLinear(input, scale, zeroPoint, options?)
 
@@ -517,7 +539,7 @@ function emitIsNaN(node: NodeIR, emitter: CodeEmitter): void {
 registerOnnxOp('IsNaN', emitIsNaN);
 
 // dynamicQuantizeLinear_op_builder.cc
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/dynamicQuantizeLinear_op_builder.cc
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/dynamicQuantizeLinear_op_builder.cc
 // Decomposes to: reduceMin/Max → scale computation → roundEven(zeroPoint) → cast → quantizeLinear
 function emitDynamicQuantizeLinear(node: NodeIR, emitter: CodeEmitter): void {
   const input = emitter.ref(node.inputs[0]);
@@ -532,19 +554,20 @@ function emitDynamicQuantizeLinear(node: NodeIR, emitter: CodeEmitter): void {
   emitter.line(`const ${qMin} = builder.constant({dataType: 'float32', shape: []}, new Float32Array([0]));`);
   emitter.line(`const ${qMax} = builder.constant({dataType: 'float32', shape: []}, new Float32Array([255]));`);
 
-  // ORT: WebNN quantizeLinear requires scale and zeroPoint to have the same rank as input.
-  // Use keepDimensions: true so reduceMin/Max produce same-rank tensors as input (all dims = 1).
-  // This avoids needing to know the input rank at codegen time (some tensors lack shape in value_info).
+  // ORT reduces to scalars (y_scale / y_zero_point are scalars) and reshapes copies to the input rank for
+  // quantizeLinear. DEVIATION: when the input rank is unknown (no value_info), keepDimensions keeps them rank-N instead.
+  const inputRank = emitter.tensorShape(node.inputs[0])?.length ?? null;
+  const reduceOpts = inputRank === null ? '{ keepDimensions: true }' : '';
 
-  // X_Min = ReduceMin(x, keepDimensions=true), X_Min_Adjusted = Min(X_Min, Q_Min)
+  // X_Min = ReduceMin(x), X_Min_Adjusted = Min(X_Min, Q_Min)
   const xMin = `${y}_x_min`;
-  emitter.line(`const ${xMin} = builder.reduceMin(${input}, { keepDimensions: true });`);
+  emitter.line(`const ${xMin} = builder.reduceMin(${input}${reduceOpts ? ', ' + reduceOpts : ''});`);
   const xMinAdj = `${y}_x_min_adj`;
   emitter.line(`const ${xMinAdj} = builder.min(${xMin}, ${qMin});`);
 
-  // X_Max = ReduceMax(x, keepDimensions=true), X_Max_Adjusted = Max(X_Max, Q_Min)
+  // X_Max = ReduceMax(x), X_Max_Adjusted = Max(X_Max, Q_Min)
   const xMax = `${y}_x_max`;
-  emitter.line(`const ${xMax} = builder.reduceMax(${input}, { keepDimensions: true });`);
+  emitter.line(`const ${xMax} = builder.reduceMax(${input}${reduceOpts ? ', ' + reduceOpts : ''});`);
   const xMaxAdj = `${y}_x_max_adj`;
   emitter.line(`const ${xMaxAdj} = builder.max(${xMax}, ${qMin});`);
 
@@ -569,9 +592,17 @@ function emitDynamicQuantizeLinear(node: NodeIR, emitter: CodeEmitter): void {
   const zp = `${y}_zp`;
   emitter.line(`const ${zp} = builder.cast(${roundedZp}, 'uint8');`);
 
-  // scale and zp already have the same rank as input (via keepDimensions: true).
-  // y = quantizeLinear(x, scale, zeroPoint)
-  emitter.line(`const ${y} = builder.quantizeLinear(${input}, ${scale}, ${zp});`);
+  // quantizeLinear needs scale/zeroPoint of the input's rank
+  let qScale = scale;
+  let qZp = zp;
+  if (inputRank !== null && inputRank > 0) {
+    const ones = `[${new Array(inputRank).fill(1).join(', ')}]`;
+    qScale = `${y}_scale_r`;
+    qZp = `${y}_zp_r`;
+    emitter.line(`const ${qScale} = builder.reshape(${scale}, ${ones});`);
+    emitter.line(`const ${qZp} = builder.reshape(${zp}, ${ones});`);
+  }
+  emitter.line(`const ${y} = builder.quantizeLinear(${input}, ${qScale}, ${qZp});`);
   // Output the scale and zeroPoint as the DynamicQuantizeLinear outputs
   if (yScale) emitter.line(`const ${yScale} = ${scale};`);
   if (yZp) emitter.line(`const ${yZp} = ${zp};`);
@@ -579,29 +610,39 @@ function emitDynamicQuantizeLinear(node: NodeIR, emitter: CodeEmitter): void {
 registerOnnxOp('DynamicQuantizeLinear', emitDynamicQuantizeLinear);
 
 // lrn_op_builder.cc — Local Response Normalization
+// y = x / (bias + alpha * avgPool_over_channels(x^2))^beta, via pow → transpose → pad → averagePool2d → transpose
 function emitLRN(node: NodeIR, emitter: CodeEmitter): void {
+  const dataType = emitter.tensorDataType(node.inputs[0]) ?? 'float32';
+  if (dataType !== 'float32' && dataType !== 'float16') return emitUnsupported(node, emitter, `unsupported data type ${dataType}`);
+  const inputShape = emitter.tensorShape(node.inputs[0]);
+  if (!inputShape || inputShape.length !== 4) return emitUnsupported(node, emitter, 'only 4D input is supported');
+
   const input = emitter.ref(node.inputs[0]);
   const output = emitter.declare(node.outputs[0]);
-  const alpha = (node.attributes.alpha as number) ?? 0.0001;
-  const beta = (node.attributes.beta as number) ?? 0.75;
-  const bias = (node.attributes.bias as number) ?? 1.0;
-  const size = (node.attributes.size as number) ?? 1;
+  const alpha = Number(node.attributes.alpha ?? 0.0001);
+  const beta = Number(node.attributes.beta ?? 0.75);
+  const bias = Number(node.attributes.bias ?? 1.0);
+  const size = Number(node.attributes.size ?? 1);
   emitter.comment(`LRN — size=${size}, alpha=${alpha}, beta=${beta}, bias=${bias}`);
-  // Decompose: y = x / (bias + alpha/size * sum(x^2, local_window))^beta
-  const sq = `${output}_sq`;
-  const alphaConst = `${output}_alpha`;
-  const biasConst = `${output}_bias`;
-  const betaConst = `${output}_beta`;
-  emitter.line(`const ${sq} = builder.mul(${input}, ${input});`);
-  emitter.line(`const ${alphaConst} = builder.constant({dataType: 'float32', shape: []}, new Float32Array([${alpha / size}]));`);
-  emitter.line(`const ${biasConst} = builder.constant({dataType: 'float32', shape: []}, new Float32Array([${bias}]));`);
-  emitter.line(`const ${betaConst} = builder.constant({dataType: 'float32', shape: []}, new Float32Array([${beta}]));`);
-  // Use averagePool as a local sum approximation
-  const pooled = `${output}_pooled`;
-  emitter.line(`const ${pooled} = builder.averagePool2d(${sq}, { windowDimensions: [1, ${size}], autoPad: 'same-upper' });`);
-  const norm = `${output}_norm`;
-  emitter.line(`const ${norm} = builder.pow(builder.add(${biasConst}, builder.mul(${alphaConst}, ${pooled})), ${betaConst});`);
-  emitter.line(`const ${output} = builder.div(${input}, ${norm});`);
+
+  const v = (s: string) => `${output}_${s}`;
+  for (const [name, value] of [['alpha', alpha], ['beta', beta], ['bias', bias], ['two', 2]] as const) {
+    emitConstant(emitter, v(name), dataType, [], [value]);
+  }
+  // DEVIATION: ORT computes ceil() on an integer division, so even sizes get trailing = floor((size-1)/2);
+  // ONNX pads ceil((size-1)/2) after the channel.
+  const leading = Math.floor((size - 1) / 2);
+  const trailing = Math.ceil((size - 1) / 2);
+
+  emitter.line(`const ${v('pow1')} = builder.pow(${input}, ${v('two')});`);
+  emitter.line(`const ${v('t1')} = builder.transpose(${v('pow1')}, { permutation: [0, 2, 3, 1] });`);
+  emitter.line(`const ${v('pad')} = builder.pad(${v('t1')}, [0, 0, 0, ${leading}], [0, 0, 0, ${trailing}]);`);
+  emitter.line(`const ${v('pool')} = builder.averagePool2d(${v('pad')}, { windowDimensions: [1, ${size}] });`);
+  emitter.line(`const ${v('t2')} = builder.transpose(${v('pool')}, { permutation: [0, 3, 1, 2] });`);
+  emitter.line(`const ${v('mul')} = builder.mul(${v('t2')}, ${v('alpha')});`);
+  emitter.line(`const ${v('add')} = builder.add(${v('mul')}, ${v('bias')});`);
+  emitter.line(`const ${v('pow2')} = builder.pow(${v('add')}, ${v('beta')});`);
+  emitter.line(`const ${output} = builder.div(${input}, ${v('pow2')});`);
 }
 registerOnnxOp('LRN', emitLRN);
 

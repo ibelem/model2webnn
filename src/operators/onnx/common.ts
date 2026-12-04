@@ -1,10 +1,12 @@
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/
 // Various shape/transform ops: Reshape, Transpose, Flatten, Squeeze, Unsqueeze,
 // Concat, Split, Slice, Expand, Gather, Pad, Tile, Clip, Cast, Softmax, etc.
 
 import type { NodeIR } from '../../ir/graph.js';
+import { onnxDataType } from '../../ir/graph.js';
 import type { CodeEmitter } from '../registry.js';
 import { registerOnnxOp } from '../registry.js';
+import { emitConstant, emitUnsupported, staticShape } from './attention_helper.js';
 
 // reshape_op_builder.cc
 // ORT resolves ONNX special values (-1 = infer, 0 = copy from input) via ReshapeHelper
@@ -229,19 +231,30 @@ function emitSplit(node: NodeIR, emitter: CodeEmitter): void {
   }
   const numOutputs = node.outputs.length;
 
-  // Try attribute first, then second input constant (opset 13+)
+  // Split sizes: `split` attribute (opset < 13), constant second input (opset 13+), or `num_outputs` (opset 18+)
   let split = node.attributes.split as number[] | undefined;
   if (!split && node.inputs.length > 1 && node.inputs[1] !== '' && emitter.isConstant(node.inputs[1])) {
     split = emitter.constantIntValues(node.inputs[1]) ?? undefined;
+  }
+
+  const inputShape = staticShape(emitter, node.inputs[0]);
+  const splitCount = node.attributes.num_outputs !== undefined ? Number(node.attributes.num_outputs) : numOutputs;
+  // DEVIATION: ORT's uneven num_outputs split is floor(d/n) repeated plus d%n (sums to less than d);
+  // ONNX says every chunk is ceil(d/n) and the last one is smaller.
+  if (!split && inputShape && inputShape[axis] % splitCount !== 0) {
+    const chunk = Math.ceil(inputShape[axis] / splitCount);
+    split = [...new Array(splitCount - 1).fill(chunk), inputShape[axis] - chunk * (splitCount - 1)];
+    if (split.some((s) => s <= 0)) return emitUnsupported(node, emitter, 'split produces an empty output');
   }
 
   const splitVar = emitter.declare(`${node.outputs[0]}_splits`);
   if (split) {
     emitter.line(`const ${splitVar} = builder.split(${input}, [${split.join(', ')}], { axis: ${axis} });`);
   } else {
-    emitter.line(`const ${splitVar} = builder.split(${input}, ${numOutputs}, { axis: ${axis} });`);
+    emitter.line(`const ${splitVar} = builder.split(${input}, ${splitCount}, { axis: ${axis} });`);
   }
   for (let i = 0; i < numOutputs; i++) {
+    if (node.outputs[i] === '') continue;
     const out = emitter.declare(node.outputs[i]);
     emitter.line(`const ${out} = ${splitVar}[${i}];`);
   }
@@ -283,28 +296,52 @@ function emitSlice(node: NodeIR, emitter: CodeEmitter): void {
     const resolvedStarts = new Array(rank).fill(0);
     const resolvedSizes = shape.slice();
     const resolvedStrides = new Array(rank).fill(1);
+    const reverseAxes: number[] = [];
 
     for (let i = 0; i < n; i++) {
       const ax = axes[i];
       const dimSize = shape[ax];
       const step = steps[i];
-      // Clamp start/end per ONNX spec
+      // Clamp start/end per SliceOp::PrepareForComputeHelper
       let s = startsRaw[i];
       let e = endsRaw[i];
-      if (s < 0) s = Math.max(0, s + dimSize);
-      if (e < 0) e = Math.max(0, e + dimSize);
-      s = Math.min(s, dimSize);
-      e = Math.min(e, dimSize);
-      // Compute size = ceil((end - start) / step)
-      const size = Math.max(0, Math.ceil((e - s) / step));
+      if (s < 0) s += dimSize;
+      s = step < 0 ? Math.min(Math.max(s, 0), dimSize - 1) : Math.min(Math.max(s, 0), dimSize);
+      if (e >= 2 ** 31 - 1) {
+        e = step < 0 ? -1 : dimSize;
+      } else if (e <= -(2 ** 31)) {
+        e = step < 0 ? -1 : 0;
+      } else {
+        if (e < 0) e += dimSize;
+        e = step < 0 ? Math.min(Math.max(e, -1), dimSize - 1) : Math.min(Math.max(e, 0), dimSize);
+      }
+      let stride = step;
+      if (step < 0) {
+        // ORT reverses the axis, then slices forward over the mirrored range.
+        reverseAxes.push(ax);
+        stride = -step;
+        s = dimSize - 1 - s;
+        e = dimSize - 1 - e;
+      }
       resolvedStarts[ax] = s;
-      resolvedSizes[ax] = size;
-      resolvedStrides[ax] = step;
+      // WebNN sizes is the window length; the output length is ceil(size / stride).
+      resolvedSizes[ax] = e - s;
+      resolvedStrides[ax] = stride;
     }
 
+    if (resolvedSizes.some((z) => z <= 0)) {
+      emitUnsupported(node, emitter, 'slice produces an empty tensor, which WebNN does not support');
+      return;
+    }
+
+    let sliceInput = input;
+    if (reverseAxes.length > 0) {
+      sliceInput = `${output}_reverse`;
+      emitter.line(`const ${sliceInput} = builder.reverse(${input}, { axes: [${reverseAxes.join(', ')}] });`);
+    }
     const hasStrides = resolvedStrides.some((s) => s !== 1);
     const stridesOpt = hasStrides ? `, { strides: [${resolvedStrides.join(', ')}] }` : '';
-    emitter.line(`const ${output} = builder.slice(${input}, [${resolvedStarts.join(', ')}], [${resolvedSizes.join(', ')}]${stridesOpt});`);
+    emitter.line(`const ${output} = builder.slice(${sliceInput}, [${resolvedStarts.join(', ')}], [${resolvedSizes.join(', ')}]${stridesOpt});`);
   } else {
     // Fallback: try to use the output shape to derive sizes
     const outputShape = emitter.tensorShape(node.outputs[0]);
@@ -323,7 +360,7 @@ function emitSlice(node: NodeIR, emitter: CodeEmitter): void {
         let s = startsRaw[i];
         if (s < 0) s = Math.max(0, s + dimSize);
         resolvedStarts[ax] = s;
-        resolvedSizes[ax] = sizes[ax];
+        resolvedSizes[ax] = steps[i] > 1 ? (sizes[ax] - 1) * steps[i] + 1 : sizes[ax];
         resolvedStrides[ax] = steps[i];
       }
       const hasStrides = resolvedStrides.some((s) => s !== 1);
@@ -347,7 +384,25 @@ function emitExpand(node: NodeIR, emitter: CodeEmitter): void {
   if (emitter.isConstant(node.inputs[1])) {
     const shapeValues = emitter.constantIntValues(node.inputs[1]);
     if (shapeValues) {
-      emitter.line(`const ${output} = builder.expand(${input}, [${shapeValues.join(', ')}]);`);
+      if (shapeValues.some((d) => d === 0)) {
+        return emitUnsupported(node, emitter, 'WebNN expand does not support a new shape with 0 dimension');
+      }
+      // ONNX Expand broadcasts bidirectionally (a 1 in the new shape keeps the input dim), WebNN expand takes the final shape.
+      const inputShape = staticShape(emitter, node.inputs[0]);
+      let finalShape = shapeValues;
+      if (inputShape) {
+        const rank = Math.max(inputShape.length, shapeValues.length);
+        finalShape = [];
+        for (let i = 0; i < rank; i++) {
+          const a = inputShape[inputShape.length - 1 - i] ?? 1;
+          const b = shapeValues[shapeValues.length - 1 - i] ?? 1;
+          if (a !== b && a !== 1 && b !== 1) {
+            return emitUnsupported(node, emitter, `input cannot expand to shape [${shapeValues.join(', ')}]`);
+          }
+          finalShape.unshift(Math.max(a, b));
+        }
+      }
+      emitter.line(`const ${output} = builder.expand(${input}, [${finalShape.join(', ')}]);`);
       return;
     }
   }
@@ -367,6 +422,7 @@ function emitGather(node: NodeIR, emitter: CodeEmitter): void {
   const input = emitter.ref(node.inputs[0]);
   const indices = emitter.ref(node.inputs[1]);
   const output = emitter.declare(node.outputs[0]);
+  // DEVIATION: ORT defaults `axis` to 1 here; the ONNX default is 0.
   let axis = (node.attributes.axis as number) ?? 0;
   // WebNN axis is unsigned long — normalize negative values
   if (axis < 0) {
@@ -507,12 +563,25 @@ function emitCast(node: NodeIR, emitter: CodeEmitter): void {
   const output = emitter.declare(node.outputs[0]);
   const to = node.attributes.to as number;
 
-  // Map ONNX type ID to WebNN data type string
-  const typeMap: Record<number, string> = {
-    1: 'float32', 2: 'uint8', 3: 'int8', 6: 'int32',
-    7: 'int64', 10: 'float16', 12: 'uint32', 13: 'uint64',
-  };
-  const targetType = typeMap[to] ?? 'float32';
+  // 21 = UINT4, 22 = INT4 (not covered by onnxDataType)
+  let targetType: string;
+  if (to === 21) targetType = 'uint4';
+  else if (to === 22) targetType = 'int4';
+  else {
+    try {
+      targetType = onnxDataType(to);
+    } catch {
+      return emitUnsupported(node, emitter, `unsupported target type ${to}`);
+    }
+  }
+  const sourceType = emitter.tensorDataType(node.inputs[0]);
+  const normalizableTypes = ['float32', 'float16', 'int32', 'int64', 'uint32', 'uint64', 'int8'];
+  if (to === 9 && sourceType && normalizableTypes.includes(sourceType)) {
+    // A plain cast would truncate e.g. 0.5 to 0; BOOL means "nonzero".
+    emitConstant(emitter, `${output}_zero`, sourceType, [], [0]);
+    emitter.line(`const ${output} = builder.notEqual(${input}, ${output}_zero);`);
+    return;
+  }
   emitter.line(`const ${output} = builder.cast(${input}, '${targetType}');`);
 }
 

@@ -9,6 +9,7 @@ import './pool.js';
 import './reduce.js';
 import './common.js';
 import './misc.js';
+import './decomposed.js';
 // Composite / advanced ops
 import './lstm.js';
 import './gru.js';

@@ -17,7 +17,7 @@ src/
 │   └── tflite.ts         # TFLite flatbuffers parser
 ├── operators/            # Operator mapping: model ops → WebNN builder calls
 │   ├── registry.ts       # Central op dispatch registry
-│   ├── onnx/             # ONNX op builders (1 file per ORT builder)
+│   ├── onnx/             # ONNX op builders (1 file per ORT builder; attention_helper.ts = shared helpers, decomposed.ts = onnx2webnn ops)
 │   └── tflite/           # TFLite op builders
 ├── weights/              # Weight extraction and packing
 │   └── packer.ts         # WGWT binary packing + manifest generation
@@ -39,13 +39,14 @@ src/
 
 All operator implementations must strictly follow the C++ op builder implementations in:
 ```
-reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/
+reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/
 ```
 
 - Port the logic 1:1 from C++ to TypeScript
 - Preserve attribute handling, default values, and edge cases
 - For composite ops (GQA, MHA, RotaryEmbedding, MatMulNBits, LSTM, GRU, Einsum), replicate the full decomposition
 - Only deviate if there is a clear bug or design issue — document any deviation with a comment explaining why
+- ONNX ops that ORT's WebNN EP does not support may follow `reference/rustnn/onnx2webnn/src/onnx/ops/` instead (see `.github/instructions/ops.instructions.md`)
 
 ### 2. Layout Handling
 
@@ -154,8 +155,8 @@ Generated WebNN code should:
 
 | Reference | Path | Use For |
 |-----------|------|---------|
-| ORT op builders | `reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/` | Op implementation logic (source of truth) |
-| ORT model builder | `reference/microsoft/onnxruntime/core/providers/webnn/builders/model_builder.*` | Graph building patterns |
+| ORT op builders | `reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/` | Op implementation logic (source of truth) |
+| ORT model builder | `reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/model_builder.*` | Graph building patterns |
 | WebNN spec (online) | https://www.w3.org/TR/webnn/ | Authoritative spec (latest) |
 | WebNN spec IDL | `reference/webnn-spec/webnn.idl.txt` | API surface, data types, op signatures |
 | WebNN spec text | `reference/webnn-spec/webnn.bs.txt` | Detailed op semantics |

@@ -514,6 +514,7 @@ export async function parseOnnx(
     }
     return {
       opType: node.opType ?? '',
+      domain: node.domain ?? '',
       inputs: [...(node.input ?? [])],
       outputs: [...(node.output ?? [])],
       attributes,

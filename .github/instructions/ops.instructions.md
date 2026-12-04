@@ -9,8 +9,19 @@ description: "Guidelines for implementing WebNN operator builders. Use when crea
 
 Every operator implementation MUST be ported from the corresponding C++ file in:
 ```
-reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/
+reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/
 ```
+
+### Secondary source: onnx2webnn
+
+ONNX ops that ORT's WebNN EP does not support (not in `builders/op_builder_factory.cc` or `builders/map_info.h`)
+may be ported from onnx2webnn instead:
+```
+reference/rustnn/onnx2webnn/src/onnx/ops/
+```
+Supported-op list: `reference/rustnn/onnx2webnn/docs/operator-conversion-status.md`.
+Always check ORT first; use onnx2webnn only when ORT has no builder for the op. Say which source an op comes
+from in the file header comment.
 
 ## File Mapping
 
@@ -24,6 +35,12 @@ One TypeScript file per ORT builder file. Name matches the ORT file:
 | `gemm_op_builder.cc` | `src/operators/onnx/gemm.ts` | Gemm, MatMul, MatMulInteger |
 | `gqa_op_builder.cc` | `src/operators/onnx/gqa.ts` | GroupQueryAttention |
 | `mha_op_builder.cc` | `src/operators/onnx/mha.ts` | MultiHeadAttention |
+| `attention_helper.h` | `src/operators/onnx/attention_helper.ts` | Shared RotaryEmbedding / ScaledDotProductAttention helpers, `emitUnsupported`, `emitConstant`, `staticShape` |
+| `rotaryEmbedding_op_builder.cc` | `src/operators/onnx/rotary.ts` | RotaryEmbedding |
+| `normalization_op_builder.cc`, `group_norm_op_builder.cc`, `lpNormalization_op_builder.cc` | `src/operators/onnx/normalization.ts` | BatchNormalization, LayerNormalization, Skip/Simplified variants, InstanceNormalization, GroupNormalization, GroupNorm, SkipGroupNorm, LpNormalization, RMSNormalization |
+| `einsum_op_builder.cc` | `src/operators/onnx/einsum.ts` | Einsum (one or two inputs) |
+| `matMulNBits_op_builder.cc`, `gatherBlockQuantized_op_builder.cc` | `src/operators/onnx/matmul_nbits.ts`, `gather_block_quantized.ts` | MatMulNBits, GatherBlockQuantized (packed uint8 constants are relabeled as uint4 beforehand by `fixQuantizedConstants()` in `src/index.ts`) |
+| *(onnx2webnn, no ORT builder)* | `src/operators/onnx/decomposed.ts` | Sinh, Cosh, Asinh, Acosh, Atanh, Swish, Mish, Celu, Selu, ThresholdedRelu, Shrink, LogSoftmax, Hardmax, Sum, CastLike, Mod |
 | ... | ... | ... |
 
 ## Implementation Pattern
@@ -37,7 +54,7 @@ For simple ops like activations:
 ```typescript
 // src/operators/onnx/activation.ts
 import type { NodeIR } from '../../ir/graph.js';
-import type { CodeEmitter } from '../../codegen/emitter.js';
+import type { CodeEmitter } from '../registry.js';
 
 export function emitActivation(node: NodeIR, emitter: CodeEmitter): void {
   const input = emitter.ref(node.inputs[0]);
@@ -67,7 +84,7 @@ builder step-by-step. Include comments referencing the C++ source:
 
 ```typescript
 // src/operators/onnx/gqa.ts
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/gqa_op_builder.cc
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/gqa_op_builder.cc
 
 export function emitGQA(node: NodeIR, emitter: CodeEmitter): void {
   // Step 1: Split packed QKV (if key/value not provided)
@@ -87,7 +104,11 @@ export function emitGQA(node: NodeIR, emitter: CodeEmitter): void {
 3. **Use node.attributes** — read ONNX attributes using same names/defaults as ORT
 4. **Handle optional inputs** — check `node.inputs[i]` exists before accessing
 5. **Comment deviations** — if you must deviate from ORT, add a `// DEVIATION:` comment with rationale
-6. **Register in registry.ts** — every op builder must be registered in the central dispatch
+6. **Register in registry.ts** — every op builder must be registered in the central dispatch (`registerOnnxOp`, and import the file from `src/operators/onnx/index.ts`)
+7. **Only emit spec-valid WebNN** — every `builder.*` method and option must exist in `reference/webnn-spec/webnn.idl.txt`; there is no `squeeze`, `unsqueeze`, `scaledDotProductAttention` or `shape`, and `reshape`/`split`/`concat` take non-negative integers only (no `0` / `-1`)
+8. **Unsupported forms** — when an op's form can't be lowered (unknown/dynamic shape, ORT-rejected attributes), call `emitUnsupported(node, emitter, reason)` before emitting any code so outputs are marked dead; never emit partial code or reference undeclared variables
+9. **ORT-rejected inputs** — follow ORT's `IsOpSupportedImpl` / `HasSupportedInputsImpl` checks (e.g. unsupported optional inputs, `training_mode`) rather than silently ignoring them
+10. **ops outside ORT** — follow onnx2webnn's decomposition and note it in the file header (see Secondary source)
 
 ## WebNN API Reference
 

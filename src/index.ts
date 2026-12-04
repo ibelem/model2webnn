@@ -1,7 +1,7 @@
 // Public library API — main entry point for model2webnn
 // Converts .onnx / .tflite models into WebNN JavaScript/TypeScript code + WGWT weights.
 
-import type { GraphIR, TensorInfo } from './ir/graph.js';
+import type { GraphIR, NodeIR, TensorInfo } from './ir/graph.js';
 import { applyFreeDimensionOverrides, getFreeDimensions, resolveRemainingDynamicDims } from './ir/graph.js';
 import { foldConstants } from './ir/constant-folding.js';
 import { parseOnnx, repropagateReshapeShapes, type ExternalDataMap } from './parsers/onnx.js';
@@ -139,10 +139,8 @@ export async function convert(
   // and ops without WebNN equivalents (Range, ConstantOfShape) in transformer models.
   foldConstants(graph);
 
-  // Reinterpret MatMulNBits packed uint8 constants as uint4 with doubled shape.
-  // ORT does this in matMulNBits_op_builder.cc — the raw bytes stay the same, but
-  // each byte is two uint4 values, so the logical element count doubles.
-  fixMatMulNBitsConstants(graph);
+  // Reinterpret packed uint8 quantized constants (MatMulNBits, GatherBlockQuantized) as uint4.
+  fixQuantizedConstants(graph);
 
   // Pack weights into WGWT format
   const packed = packWeights(graph.constants);
@@ -263,50 +261,55 @@ export { generateHtml } from './codegen/html.js';
 export { getSupportedOnnxOps, getSupportedTfliteOps } from './operators/registry.js';
 
 /**
- * Reinterpret MatMulNBits packed uint8 constants (B and zero_points) as uint4.
- * Ported from ORT matMulNBits_op_builder.cc: the raw bytes stay the same but
- * WebNN's uint4 type interprets each byte as two 4-bit elements.
+ * Reinterpret packed uint8 constants of MatMulNBits / GatherBlockQuantized as uint4.
+ * Ported from ORT matMulNBits_op_builder.cc and gatherBlockQuantized_op_builder.cc: the raw bytes stay
+ * the same but WebNN's uint4 type reads each byte as two 4-bit elements.
  *
- * B:  uint8 [N, n_blocks, blob_size]  → uint4 [N, n_blocks, blob_size * 2]
- * zp: uint8 [N, ceil(n_blocks/2)]     → uint4 [N, n_blocks, 1]
+ * MatMulNBits (bits=4):  B  uint8 [N, n_blocks, blob_size] → uint4 [N, n_blocks, blob_size * 2]
+ *                        zp uint8 packed                   → uint4 [N, n_blocks, 1]
+ * MatMulNBits (bits=8):  zp uint8 flat                     → uint8 [N, n_blocks, 1]
+ * GatherBlockQuantized (uint8 data, bits=4, quantize_axis last):
+ *                        data → uint4 with the last dim doubled, zp → uint4 with the scales shape
  */
-function fixMatMulNBitsConstants(graph: GraphIR): void {
+function fixQuantizedConstants(graph: GraphIR): void {
   const constantMap = new Map(graph.constants.map((c) => [c.name, c]));
   const fixed = new Set<string>();
 
+  const retype = (name: string, dataType: 'uint4' | 'uint8', shape: number[]): void => {
+    const c = constantMap.get(name);
+    if (!c || c.dataType !== 'uint8' || fixed.has(name)) return;
+    c.dataType = dataType;
+    c.shape = shape;
+    fixed.add(name);
+    if (graph.shapes) graph.shapes.set(name, [...shape]);
+    if (graph.dataTypes) graph.dataTypes.set(name, dataType);
+  };
+  const numericShape = (name: string): number[] | null => {
+    const shape = graph.shapes?.get(name) ?? constantMap.get(name)?.shape;
+    return shape && shape.every((d) => typeof d === 'number') ? (shape as number[]) : null;
+  };
+  const hasInput = (node: NodeIR, i: number) => node.inputs.length > i && node.inputs[i] !== '';
+
   for (const node of graph.nodes) {
-    if (node.opType !== 'MatMulNBits') continue;
-
-    const bName = node.inputs[1];
-    const bConst = constantMap.get(bName);
-    if (bConst && bConst.dataType === 'uint8' && !fixed.has(bName)) {
-      // Double the last dimension: each uint8 byte holds 2 uint4 values
-      const lastDim = bConst.shape[bConst.shape.length - 1];
-      if (typeof lastDim === 'number') {
-        bConst.shape[bConst.shape.length - 1] = lastDim * 2;
-      }
-      bConst.dataType = 'uint4';
-      fixed.add(bName);
-      // Update shape/dataType maps if present
-      if (graph.shapes) graph.shapes.set(bName, [...bConst.shape]);
-      if (graph.dataTypes) graph.dataTypes.set(bName, 'uint4');
-    }
-
-    // Zero points (input index 3) — also packed uint8 → uint4
-    if (node.inputs.length > 3 && node.inputs[3] !== '') {
-      const zpName = node.inputs[3];
-      const zpConst = constantMap.get(zpName);
-      if (zpConst && zpConst.dataType === 'uint8' && !fixed.has(zpName)) {
-        const N = (node.attributes.N as number) ?? 0;
-        const K = (node.attributes.K as number) ?? 0;
-        const blockSize = (node.attributes.block_size as number) ?? 32;
-        const nBlocks = Math.ceil(K / blockSize);
-        zpConst.dataType = 'uint4';
-        zpConst.shape = [N, nBlocks, 1];
-        fixed.add(zpName);
-        if (graph.shapes) graph.shapes.set(zpName, [N, nBlocks, 1]);
-        if (graph.dataTypes) graph.dataTypes.set(zpName, 'uint4');
-      }
+    if (node.opType === 'MatMulNBits') {
+      const bits = Number(node.attributes.bits ?? 4);
+      const bShape = numericShape(node.inputs[1]);
+      if (!bShape || bShape.length !== 3 || !constantMap.has(node.inputs[1])) continue;
+      const N = Number(node.attributes.N ?? 0);
+      const nBlocks = bShape[1];
+      if (bits === 4) retype(node.inputs[1], 'uint4', [bShape[0], bShape[1], bShape[2] * 2]);
+      if (hasInput(node, 3)) retype(node.inputs[3], bits === 4 ? 'uint4' : 'uint8', [N, nBlocks, 1]);
+    } else if (node.opType === 'GatherBlockQuantized') {
+      const bits = Number(node.attributes.bits ?? 4);
+      const dataShape = numericShape(node.inputs[0]);
+      const scalesShape = numericShape(node.inputs[2]);
+      if (bits !== 4 || !dataShape || !scalesShape || dataShape.length === 0) continue;
+      let quantizeAxis = Number(node.attributes.quantize_axis ?? 1);
+      if (quantizeAxis < 0) quantizeAxis += dataShape.length;
+      if (quantizeAxis !== dataShape.length - 1) continue;
+      if (!constantMap.has(node.inputs[0]) || (hasInput(node, 3) && !constantMap.has(node.inputs[3]))) continue;
+      retype(node.inputs[0], 'uint4', [...dataShape.slice(0, -1), dataShape[dataShape.length - 1] * 2]);
+      if (hasInput(node, 3)) retype(node.inputs[3], 'uint4', scalesShape);
     }
   }
 }

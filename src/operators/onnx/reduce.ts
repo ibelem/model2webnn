@@ -1,4 +1,4 @@
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/reduction_op_builder.cc
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/reduction_op_builder.cc
 // Maps ONNX Reduce* ops → WebNN reduce* equivalents
 
 import type { NodeIR } from '../../ir/graph.js';

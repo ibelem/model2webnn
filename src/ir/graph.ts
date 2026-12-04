@@ -29,6 +29,7 @@ export interface ConstantInfo extends TensorInfo {
 
 export interface NodeIR {
   opType: string; // original model op name (e.g. "Conv", "CONV_2D")
+  domain?: string; // ONNX operator domain ("" / "ai.onnx" / "com.microsoft" ...)
   inputs: string[]; // tensor names
   outputs: string[]; // tensor names
   attributes: Record<string, unknown>;

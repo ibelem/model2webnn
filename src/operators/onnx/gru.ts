@@ -1,4 +1,4 @@
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/gru_op_builder.cc
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/gru_op_builder.cc
 // ONNX GRU → WebNN builder.gru()
 
 import type { NodeIR } from '../../ir/graph.js';
@@ -25,7 +25,8 @@ function emitGRU(node: NodeIR, emitter: CodeEmitter): void {
   // Activations
   const activations = node.attributes.activations as string[] | undefined;
   if (activations?.length) {
-    const mapped = activations.map((a) => `'${a.toLowerCase()}'`);
+    // ORT uses only the first 2 (forward-direction) activations
+    const mapped = activations.slice(0, 2).map((a) => `'${a.toLowerCase()}'`);
     opts.push(`activations: [${mapped.join(', ')}]`);
   }
 
@@ -37,7 +38,7 @@ function emitGRU(node: NodeIR, emitter: CodeEmitter): void {
   opts.push(`resetAfter: ${!!linearBeforeReset}`);
 
   // Return sequence if output Y exists
-  const returnSequence = node.outputs.length > 1 && node.outputs[1] !== '';
+  const returnSequence = node.outputs.length > 0 && node.outputs[0] !== '';
   opts.push(`returnSequence: ${returnSequence}`);
 
   // Bias — split ONNX bias [num_dir, 6*hidden] into [bias, recurrentBias]
@@ -61,14 +62,14 @@ function emitGRU(node: NodeIR, emitter: CodeEmitter): void {
   const resultVar = `${(output ?? 'gru')}_result`;
   emitter.line(`const ${resultVar} = builder.gru(${input}, ${weight}, ${recurrentWeight}, ${stepsVar}, ${hiddenSize}, { ${opts.join(', ')} });`);
 
-  // Outputs: [Y_h, Y]
+  // WebNN returns [Y_h, Y]; ONNX expects [Y, Y_h]
   if (node.outputs.length > 0 && node.outputs[0] !== '') {
-    const yh = emitter.declare(node.outputs[0]);
-    emitter.line(`const ${yh} = ${resultVar}[0];`);
+    const y = emitter.declare(node.outputs[0]);
+    emitter.line(`const ${y} = ${resultVar}[1];`);
   }
   if (node.outputs.length > 1 && node.outputs[1] !== '') {
-    const y = emitter.declare(node.outputs[1]);
-    emitter.line(`const ${y} = ${resultVar}[1];`);
+    const yh = emitter.declare(node.outputs[1]);
+    emitter.line(`const ${yh} = ${resultVar}[0];`);
   }
 }
 

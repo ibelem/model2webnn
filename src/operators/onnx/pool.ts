@@ -1,4 +1,4 @@
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/pool_op_builder.cc
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/pool_op_builder.cc
 // Maps: AveragePool, MaxPool, GlobalAveragePool, GlobalMaxPool, LpPool
 
 import type { NodeIR } from '../../ir/graph.js';
@@ -85,7 +85,8 @@ function emitPool(node: NodeIR, emitter: CodeEmitter): void {
   // ceil_mode for non-global
   const ceilMode = (node.attributes.ceil_mode as number) ?? 0;
   if (ceilMode) {
-    opts.push(`roundingType: 'ceil'`);
+    // Renamed from roundingType in the current spec/Chromium (ORT still emits the old name)
+    opts.push(`outputShapeRounding: 'ceil'`);
   }
 
   const optsStr = opts.length > 0 ? `, { ${opts.join(', ')} }` : '';

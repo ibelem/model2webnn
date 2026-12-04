@@ -1,61 +1,108 @@
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/rotaryEmbedding_op_builder.cc
-// ONNX RotaryEmbedding → WebNN decomposition
-// Decomposes to: split → mul(cos) → mul(sin) → add → concat
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/rotaryEmbedding_op_builder.cc
+// ONNX / com.microsoft RotaryEmbedding → split/concat/mul/add decomposition (see attention_helper.ts).
 
 import type { NodeIR } from '../../ir/graph.js';
 import type { CodeEmitter } from '../registry.js';
 import { registerOnnxOp } from '../registry.js';
+import { applyRotaryEmbedding, emitUnsupported, hasInput, staticShape } from './attention_helper.js';
+
+// ONNX domain: (X, cos_cache, sin_cache, position_ids?); com.microsoft: (input, position_ids, cos_cache, sin_cache).
+function isOnnxDomain(node: NodeIR, emitter: CodeEmitter): boolean {
+  if (node.domain !== undefined) return node.domain === '' || node.domain === 'ai.onnx';
+  const type = emitter.tensorDataType(node.inputs[1]);
+  return type !== 'int32' && type !== 'int64';
+}
 
 function emitRotaryEmbedding(node: NodeIR, emitter: CodeEmitter): void {
-  const input = emitter.ref(node.inputs[0]);  // [B, S, N, H] or [B, S, hidden]
-  const output = emitter.declare(node.outputs[0]);
+  const onnxDomain = isOnnxDomain(node, emitter);
+  const cosIdx = onnxDomain ? 1 : 2;
+  const sinIdx = onnxDomain ? 2 : 3;
+  const posIdx = onnxDomain ? 3 : 1;
 
-  emitter.comment('RotaryEmbedding');
-
-  // Input layout depends on domain — com.microsoft vs onnx
-  // Determine cos/sin cache input indices
-  // Standard: input(0), position_ids(1), cos_cache(2), sin_cache(3)
-  // For opset 23+, position_ids may be optional
-  const posIdsIdx = 1;
-  const cosCacheIdx = 2;
-  const sinCacheIdx = 3;
-
-  const hasPosIds = node.inputs.length > posIdsIdx && node.inputs[posIdsIdx] !== '';
-  const cosCache = emitter.ref(node.inputs[cosCacheIdx]);
-  const sinCache = emitter.ref(node.inputs[sinCacheIdx]);
-
-  // Gather cos/sin using position_ids
-  let cos: string, sin: string;
-  if (hasPosIds) {
-    const posIds = emitter.ref(node.inputs[posIdsIdx]);
-    cos = `${output}_cos`;
-    sin = `${output}_sin`;
-    emitter.line(`const ${cos} = builder.gather(${cosCache}, ${posIds}, { axis: 0 });`);
-    emitter.line(`const ${sin} = builder.gather(${sinCache}, ${posIds}, { axis: 0 });`);
-  } else {
-    cos = cosCache;
-    sin = sinCache;
+  const dataType = emitter.tensorDataType(node.inputs[0]) ?? 'float32';
+  if (dataType !== 'float32' && dataType !== 'float16') {
+    return emitUnsupported(node, emitter, `unsupported data type ${dataType}`);
   }
 
-  // Split input into halves along last dimension
-  const x1 = `${output}_x1`;
-  const x2 = `${output}_x2`;
-  emitter.line(`const ${x1} = builder.split(${input}, 2, { axis: -1 })[0];`);
-  emitter.line(`const ${x2} = builder.split(${input}, 2, { axis: -1 })[1];`);
+  const inputShape = staticShape(emitter, node.inputs[0]);
+  const cosShape = staticShape(emitter, node.inputs[cosIdx]);
+  if (!inputShape || !cosShape) return emitUnsupported(node, emitter, 'input and cos_cache shapes must be static');
 
-  // x' = x * cos - rotate_half(x) * sin
-  // rotate_half(x) = [-x2, x1]
-  const xCos = `${output}_xcos`;
-  emitter.line(`const ${xCos} = builder.mul(${input}, ${cos});`);
+  const hasPositionIds = hasInput(node, posIdx);
+  let positionIdsIsOffset = false;
+  let posBatch = 1;
+  if (hasPositionIds) {
+    const posShape = staticShape(emitter, node.inputs[posIdx]);
+    if (!posShape) return emitUnsupported(node, emitter, 'position_ids shape must be static');
+    // A 1D position_ids is the start offset of each sequence.
+    positionIdsIsOffset = posShape.length === 1;
+    posBatch = posShape[0];
+  }
 
-  const negX2 = `${output}_negx2`;
-  emitter.line(`const ${negX2} = builder.neg(${x2});`);
-  const rotated = `${output}_rot`;
-  emitter.line(`const ${rotated} = builder.concat([${negX2}, ${x1}], -1);`);
-  const xSin = `${output}_xsin`;
-  emitter.line(`const ${xSin} = builder.mul(${rotated}, ${sin});`);
+  const interleaved = Number(node.attributes.interleaved ?? 0) !== 0;
+  let numHeads = Number(node.attributes.num_heads ?? 0);
+  let rotaryEmbeddingDim = Number(node.attributes.rotary_embedding_dim ?? 0);
 
-  emitter.line(`const ${output} = builder.add(${xCos}, ${xSin});`);
+  // 3D [B, S, hidden] or 4D [B, N, S, H]
+  const is4d = inputShape.length === 4;
+  const batchSize = inputShape[0];
+  let sequenceLength: number;
+  let headSize: number;
+  if (is4d) {
+    numHeads = inputShape[1];
+    sequenceLength = inputShape[2];
+    headSize = inputShape[3];
+  } else {
+    sequenceLength = inputShape[1];
+    const hiddenSize = inputShape[2];
+    if (onnxDomain) {
+      if (!numHeads) return emitUnsupported(node, emitter, 'num_heads is required for 3D input');
+      headSize = hiddenSize / numHeads;
+    } else if (numHeads === 0) {
+      headSize = cosShape[1] * 2;
+      numHeads = hiddenSize / headSize;
+    } else {
+      headSize = hiddenSize / numHeads;
+    }
+  }
+  if (rotaryEmbeddingDim === 0) rotaryEmbeddingDim = headSize;
+
+  const input = emitter.ref(node.inputs[0]);
+  const output = emitter.declare(node.outputs[0]);
+  emitter.comment('RotaryEmbedding');
+
+  // Bring input to [B, S, N, H] so it broadcasts with the gathered cos/sin.
+  const prepared = `${output}_input`;
+  if (is4d) {
+    emitter.line(`const ${prepared} = builder.transpose(${input}, { permutation: [0, 2, 1, 3] });`);
+  } else {
+    emitter.line(`const ${prepared} = builder.reshape(${input}, [${batchSize}, ${sequenceLength}, ${numHeads}, ${headSize}]);`);
+  }
+
+  const rotated = applyRotaryEmbedding(emitter, {
+    prefix: output,
+    input: prepared,
+    cosCache: emitter.ref(node.inputs[cosIdx]),
+    sinCache: emitter.ref(node.inputs[sinIdx]),
+    positionIds: hasPositionIds ? emitter.ref(node.inputs[posIdx]) : undefined,
+    positionIdsDataType: hasPositionIds ? (emitter.tensorDataType(node.inputs[posIdx]) ?? 'int64') : 'int64',
+    positionIdsIsOffset,
+    cosSinBatch: hasPositionIds && !positionIdsIsOffset ? posBatch : 1,
+    dataType,
+    batchSize,
+    sequenceLength,
+    numHeads,
+    headSize,
+    rotaryEmbeddingDim,
+    interleaved,
+  });
+
+  if (is4d) {
+    // {0, 2, 1, 3} is its own inverse
+    emitter.line(`const ${output} = builder.transpose(${rotated}, { permutation: [0, 2, 1, 3] });`);
+  } else {
+    emitter.line(`const ${output} = builder.reshape(${rotated}, [${inputShape.join(', ')}]);`);
+  }
 }
 
 registerOnnxOp('RotaryEmbedding', emitRotaryEmbedding);

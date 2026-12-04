@@ -1,167 +1,171 @@
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/conv_op_builder.cc
-// Maps ONNX Conv, ConvInteger → conv2d, ConvTranspose → convTranspose2d
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/conv_op_builder.cc
+//              and builder_utils.cc (HandleAutoPad, ComputeConvTransposePadsAndOutputShape)
+// Maps ONNX Conv, ConvInteger → conv2d, ConvTranspose → convTranspose2d. 1-D convolutions are lowered to 2-D.
 
 import type { NodeIR } from '../../ir/graph.js';
 import type { CodeEmitter } from '../registry.js';
 import { registerOnnxOps } from '../registry.js';
+import { emitUnsupported, hasInput, staticShape } from './attention_helper.js';
+
+type AutoPad = 'NOTSET' | 'VALID' | 'SAME_UPPER' | 'SAME_LOWER';
+
+// ComputePad (core/providers/common.h) for one spatial axis
+function computeSamePad(inSize: number, stride: number, kernel: number, dilation: number, type: AutoPad): [number, number] {
+  const effectiveKernel = (kernel - 1) * dilation + 1;
+  const outSize = Math.ceil(inSize / stride);
+  const total = Math.max(0, (outSize - 1) * stride + effectiveKernel - inSize);
+  return type === 'SAME_UPPER' ? [Math.floor(total / 2), total - Math.floor(total / 2)]
+    : [total - Math.floor(total / 2), Math.floor(total / 2)];
+}
+
+// ComputeConvTransposePadAndOutputShape for one spatial axis → [padHead, padTail, outSize]
+function computeTransposePad(
+  inSize: number, stride: number, kernel: number, dilation: number, adj: number,
+  type: AutoPad, padHead: number, padTail: number, outSize: number | null,
+): [number, number, number] {
+  const totalPad = (out: number) => Math.max(0, (inSize - 1) * stride + adj + (kernel - 1) * dilation + 1 - out);
+  // SAME_UPPER pads more on the tail; every other mode pads more on the head.
+  const distribute = (total: number): [number, number] => (type === 'SAME_UPPER'
+    ? [Math.floor(total / 2), total - Math.floor(total / 2)]
+    : [total - Math.floor(total / 2), Math.floor(total / 2)]);
+
+  if (outSize !== null) {
+    [padHead, padTail] = distribute(totalPad(outSize));
+    return [padHead, padTail, outSize];
+  }
+  if (type === 'SAME_UPPER' || type === 'SAME_LOWER') {
+    [padHead, padTail] = distribute(totalPad(inSize * stride));
+  }
+  return [padHead, padTail, (inSize - 1) * stride + adj + (kernel - 1) * dilation + 1 - padHead - padTail];
+}
 
 function emitConv(node: NodeIR, emitter: CodeEmitter): void {
-  const input = emitter.ref(node.inputs[0]);
-  const weight = emitter.ref(node.inputs[1]);
-  const output = emitter.declare(node.outputs[0]);
-
   const isConvInteger = node.opType === 'ConvInteger';
   const isTranspose = node.opType === 'ConvTranspose';
   const webnnOp = isTranspose ? 'convTranspose2d' : 'conv2d';
 
-  // Build options object
+  // The input shape is often absent from value_info; it is only required for conv1d, SAME auto_pad and ConvTranspose sizes.
+  const inputShape = staticShape(emitter, node.inputs[0]);
+  const weightShape = staticShape(emitter, node.inputs[1])
+    ?? (emitter.isConstant(node.inputs[1]) ? emitter.constantShape(node.inputs[1]) : null);
+  if (!weightShape || (weightShape.length !== 3 && weightShape.length !== 4)) {
+    return emitUnsupported(node, emitter, 'weight must have a static 3D or 4D shape (only conv 1d / 2d is supported)');
+  }
+  if (inputShape && inputShape.length !== 3 && inputShape.length !== 4) {
+    return emitUnsupported(node, emitter, 'only conv 1d / 2d is supported');
+  }
+  const is1d = weightShape.length === 3;
+  if (is1d && !inputShape) return emitUnsupported(node, emitter, 'conv1d needs a static input shape');
+  const outputShape = is1d ? staticShape(emitter, node.outputs[0]) : null;
+  if (is1d && !outputShape) return emitUnsupported(node, emitter, 'conv1d needs a static output shape');
+
+  let input = emitter.ref(node.inputs[0]);
+  let weight = emitter.ref(node.inputs[1]);
+  const output = emitter.declare(node.outputs[0]);
+
+  const attrArray = (name: string, fallback: number[]) => (node.attributes[name] as number[] | undefined) ?? fallback;
+  let strides = attrArray('strides', [1, 1]);
+  let dilations = attrArray('dilations', [1, 1]);
+  let pads = attrArray('pads', [0, 0, 0, 0]);
+  const spatialInput = inputShape ? [...inputShape] : null;
+  const spatialWeight = [...weightShape];
+
+  // conv1d: append a trailing 1 dimension to input, weight, strides, dilations and pads
+  if (is1d) {
+    spatialInput!.push(1);
+    spatialWeight.push(1);
+    strides = [...strides, 1].slice(0, 2);
+    dilations = [...dilations, 1].slice(0, 2);
+    if (pads.length === 2) pads = [pads[0], 0, pads[1], 0];
+    input = `${output}_x4d`;
+    weight = `${output}_w4d`;
+    emitter.line(`const ${input} = builder.reshape(${emitter.ref(node.inputs[0])}, [${spatialInput!.join(', ')}]);`);
+    emitter.line(`const ${weight} = builder.reshape(${emitter.ref(node.inputs[1])}, [${spatialWeight.join(', ')}]);`);
+  }
+
+  const autoPad = String(node.attributes.auto_pad ?? 'NOTSET') as AutoPad;
   const opts: string[] = [];
-
-  // Padding: ONNX uses [top, left, bottom, right], WebNN uses [top, bottom, left, right]
-  const pads = node.attributes.pads as number[] | undefined;
-  if (pads && pads.length === 4) {
-    // ONNX: [top, left, bottom, right] → WebNN: [top, bottom, left, right]
-    opts.push(`padding: [${pads[0]}, ${pads[2]}, ${pads[1]}, ${pads[3]}]`);
+  const [kH, kW] = [spatialWeight[2], spatialWeight[3]];
+  const [inH, inW] = spatialInput ? [spatialInput[2], spatialInput[3]] : [null, null];
+  const sameAutoPad = autoPad === 'SAME_UPPER' || autoPad === 'SAME_LOWER';
+  if (inH === null && sameAutoPad) {
+    return emitUnsupported(node, emitter, 'auto_pad SAME needs a static input shape');
   }
 
-  const strides = node.attributes.strides as number[] | undefined;
-  if (strides && !(strides[0] === 1 && strides[1] === 1)) {
-    opts.push(`strides: [${strides.join(', ')}]`);
-  }
-
-  const dilations = node.attributes.dilations as number[] | undefined;
-  if (dilations && !(dilations[0] === 1 && dilations[1] === 1)) {
-    opts.push(`dilations: [${dilations.join(', ')}]`);
-  }
-
-  const group = (node.attributes.group as number) ?? 1;
-  if (group > 1) {
-    opts.push(`groups: ${group}`);
-  }
-
-  // auto_pad handling — compute explicit padding since autoPad is not in the WebNN spec
-  const autoPad = node.attributes.auto_pad as string | undefined;
-  if (autoPad && autoPad !== 'NOTSET' && (autoPad === 'SAME_UPPER' || autoPad === 'SAME_LOWER')) {
-    // ONNX NCHW: H=shape[2], W=shape[3]
-    const inputShape = emitter.tensorShape(node.inputs[0]);
-    const weightShape = emitter.constantShape(node.inputs[1]);
-    if (inputShape && typeof inputShape[2] === 'number' && typeof inputShape[3] === 'number') {
-      const inH = inputShape[2] as number;
-      const inW = inputShape[3] as number;
-      // For conv2d, kernel H/W at indices 2,3 (OIHW default)
-      const kH = weightShape[2];
-      const kW = weightShape[3];
-      const sH = strides ? strides[0] : 1;
-      const sW = strides ? strides[1] : 1;
-      const dH = dilations ? dilations[0] : 1;
-      const dW = dilations ? dilations[1] : 1;
-      const effectiveKH = (kH - 1) * dH + 1;
-      const effectiveKW = (kW - 1) * dW + 1;
-      const outH = Math.ceil(inH / sH);
-      const outW = Math.ceil(inW / sW);
-      const totalPadH = Math.max(0, (outH - 1) * sH + effectiveKH - inH);
-      const totalPadW = Math.max(0, (outW - 1) * sW + effectiveKW - inW);
-      if (autoPad === 'SAME_UPPER') {
-        const padTop = Math.floor(totalPadH / 2);
-        const padBottom = totalPadH - padTop;
-        const padLeft = Math.floor(totalPadW / 2);
-        const padRight = totalPadW - padLeft;
-        opts.push(`padding: [${padTop}, ${padBottom}, ${padLeft}, ${padRight}]`);
-      } else {
-        // SAME_LOWER: extra padding goes to beginning
-        const padBottom = Math.floor(totalPadH / 2);
-        const padTop = totalPadH - padBottom;
-        const padRight = Math.floor(totalPadW / 2);
-        const padLeft = totalPadW - padRight;
-        opts.push(`padding: [${padTop}, ${padBottom}, ${padLeft}, ${padRight}]`);
-      }
-    }
-  }
-
-  // ConvTranspose specific: output_padding
   if (isTranspose) {
-    const outputPadding = node.attributes.output_padding as number[] | undefined;
-    if (outputPadding && outputPadding.some((p: number) => p !== 0)) {
+    let outputPadding = attrArray('output_padding', [0, 0]);
+    if (outputPadding.length === 1 && is1d) outputPadding = [outputPadding[0], 0];
+    let requested = attrArray('output_shape', [-1, -1]);
+    if (requested.length === 1 && is1d && requested[0] !== -1) requested = [requested[0], 1];
+    if (inH !== null && inW !== null) {
+      const [padTop, padBottom, outH] = computeTransposePad(
+        inH, strides[0], kH, dilations[0], outputPadding[0], autoPad, pads[0], pads[2],
+        requested[0] === -1 ? null : requested[0]);
+      const [padLeft, padRight, outW] = computeTransposePad(
+        inW, strides[1], kW, dilations[1], outputPadding[1], autoPad, pads[1], pads[3],
+        requested[1] === -1 ? null : requested[1]);
+      pads = [padTop, padLeft, padBottom, padRight];
       opts.push(`outputPadding: [${outputPadding.join(', ')}]`);
+      opts.push(`outputSizes: [${outH}, ${outW}]`);
+    } else {
+      // Without the input shape the output size cannot be computed; pass the attributes through.
+      if (outputPadding.some((p) => p !== 0)) opts.push(`outputPadding: [${outputPadding.join(', ')}]`);
+      if (requested[0] !== -1 && requested[1] !== -1) opts.push(`outputSizes: [${requested.join(', ')}]`);
     }
-    const outputShape = node.attributes.output_shape as number[] | undefined;
-    if (outputShape) {
-      opts.push(`outputSizes: [${outputShape.join(', ')}]`);
-    }
+  } else if (sameAutoPad) {
+    const [padTop, padBottom] = computeSamePad(inH!, strides[0], kH, dilations[0], autoPad);
+    const [padLeft, padRight] = computeSamePad(inW!, strides[1], kW, dilations[1], autoPad);
+    pads = [padTop, padLeft, padBottom, padRight];
   }
 
-  // Bias (optional 3rd input) — ConvInteger uses input[2] as x_zero_point, not bias
-  if (!isConvInteger) {
-    const hasBias = node.inputs.length > 2 && node.inputs[2] !== '';
-    if (hasBias) {
-      const bias = emitter.ref(node.inputs[2]);
-      opts.push(`bias: ${bias}`);
-    }
-  }
-
+  // ONNX pads [top, left, bottom, right] → WebNN padding [top, bottom, left, right]
+  if (pads.some((p) => p !== 0)) opts.push(`padding: [${pads[0]}, ${pads[2]}, ${pads[1]}, ${pads[3]}]`);
+  if (strides.some((s) => s !== 1)) opts.push(`strides: [${strides.join(', ')}]`);
+  if (dilations.some((d) => d !== 1)) opts.push(`dilations: [${dilations.join(', ')}]`);
+  const group = Number(node.attributes.group ?? 1);
+  if (group > 1) opts.push(`groups: ${group}`);
+  // ConvInteger's input 2 is x_zero_point, not a bias
+  if (!isConvInteger && hasInput(node, 2)) opts.push(`bias: ${emitter.ref(node.inputs[2])}`);
   const optsStr = opts.length > 0 ? `, { ${opts.join(', ')} }` : '';
 
-  if (isConvInteger) {
-    // ORT conv_op_builder.cc: ConvInteger decomposes to dequantizeLinear → conv2d → cast(int32)
-    // WebNN conv2d only supports float32/float16 inputs, so we need to dequantize first.
-    // DEVIATION from ORT: use cast+sub instead of dequantizeLinear for x, because x_zero_point
-    // may come from DynamicQuantizeLinear on a tensor whose rank is absent from value_info.
-    // cast+sub is equivalent when scale=1.0: dequantize(x, 1.0, zp) ≡ cast(x) − cast(zp).
+  const result = is1d ? `${output}_y4d` : output;
 
-    // Dequantize x: cast(x, float32) - cast(x_zero_point, float32)
-    const hasXZp = node.inputs.length > 2 && node.inputs[2] !== '';
+  if (isConvInteger) {
+    // ConvInteger: dequantize x and w → conv2d → cast(int32)
+    // DEVIATION from ORT: x uses cast+sub instead of dequantizeLinear because x_zero_point may come from
+    // DynamicQuantizeLinear on a tensor whose rank is absent from value_info. dequantize(x, 1.0, zp) ≡ cast(x) − cast(zp).
     const castX = `${output}_cast_x`;
     emitter.line(`const ${castX} = builder.cast(${input}, 'float32');`);
-    const dequantX = `${output}_dequant_x`;
-    if (hasXZp) {
-      const xZpRaw = emitter.ref(node.inputs[2]);
-      const castXZp = `${output}_cast_x_zp`;
-      emitter.line(`const ${castXZp} = builder.cast(${xZpRaw}, 'float32');`);
-      emitter.line(`const ${dequantX} = builder.sub(${castX}, ${castXZp});`);
-    } else {
-      emitter.line(`const ${dequantX} = ${castX};`);
+    let dequantX = castX;
+    if (hasInput(node, 2)) {
+      emitter.line(`const ${output}_cast_x_zp = builder.cast(${emitter.ref(node.inputs[2])}, 'float32');`);
+      dequantX = `${output}_dequant_x`;
+      emitter.line(`const ${dequantX} = builder.sub(${castX}, ${output}_cast_x_zp);`);
     }
 
-    // Dequantize w: dequantizeLinear(w, scale=1.0, w_zero_point)
-    // w is a constant with a known static shape, so dequantizeLinear with rank-matched scale/zp works.
-    // w_zero_point is input[3] (optional), per-channel if rank-1.
-    const weightShape = emitter.tensorShape(node.inputs[1]);
-    const weightRank = weightShape ? weightShape.length : 4;
-    const wTargetShape = Array(weightRank).fill(1);
-    let wZpRef: string;
-    const hasWZp = node.inputs.length > 3 && node.inputs[3] !== '';
-    if (hasWZp) {
-      const wZpRaw = emitter.ref(node.inputs[3]);
-      // Per-channel w_zero_point: if 1-D with C_out elements, reshape to [C_out, 1, 1, 1]
-      // so that it broadcasts correctly along dim 0 (output channels) of OIHW weight.
-      const wZpShape = emitter.isConstant(node.inputs[3]) ? emitter.constantShape(node.inputs[3]) : null;
-      const wZpGraphShape = emitter.tensorShape(node.inputs[3]);
-      const wZpRank = wZpShape ? wZpShape.length : (wZpGraphShape ? wZpGraphShape.length : 0);
-      if (wZpRank === 1 && weightShape && typeof weightShape[0] === 'number') {
-        wTargetShape[0] = weightShape[0]; // C_out at dim 0 of OIHW weight
-      }
-      wZpRef = `${output}_w_zp_reshaped`;
-      emitter.line(`const ${wZpRef} = builder.reshape(${wZpRaw}, [${wTargetShape.join(', ')}]);`);
+    // w: dequantizeLinear(w, 1.0, w_zero_point); a 1-D (per-output-channel) zero point goes on the O axis of OIHW.
+    const wTargetShape = new Array(spatialWeight.length).fill(1);
+    let wZp: string;
+    const inputDtype = emitter.tensorDataType(node.inputs[0]) ?? 'uint8';
+    if (hasInput(node, 3)) {
+      const wZpShape = staticShape(emitter, node.inputs[3]);
+      if (wZpShape && wZpShape.length === 1) wTargetShape[0] = spatialWeight[0];
+      wZp = `${output}_w_zp`;
+      emitter.line(`const ${wZp} = builder.reshape(${emitter.ref(node.inputs[3])}, [${wTargetShape.join(', ')}]);`);
     } else {
-      const inputDtype = emitter.tensorDataType(node.inputs[0]) ?? 'uint8';
+      wZp = `${output}_w_zp`;
       const arrayType = inputDtype === 'int8' ? 'Int8Array' : 'Uint8Array';
-      wZpRef = `${output}_w_zp`;
-      emitter.line(`const ${wZpRef} = builder.constant({dataType: '${inputDtype}', shape: [${wTargetShape.join(', ')}]}, new ${arrayType}([0]));`);
+      emitter.line(`const ${wZp} = builder.constant({ dataType: '${inputDtype}', shape: [${wTargetShape.join(', ')}] }, new ${arrayType}([0]));`);
     }
-    const wScaleRef = `${output}_w_scale`;
-    emitter.line(`const ${wScaleRef} = builder.constant({dataType: 'float32', shape: [${wTargetShape.join(', ')}]}, new Float32Array([1]));`);
-    const dequantW = `${output}_dequant_w`;
-    emitter.line(`const ${dequantW} = builder.dequantizeLinear(${weight}, ${wScaleRef}, ${wZpRef});`);
-
-    // Conv2d with float32 inputs
-    const convOut = `${output}_conv`;
-    emitter.line(`const ${convOut} = builder.${webnnOp}(${dequantX}, ${dequantW}${optsStr});`);
-
-    // Cast output to int32
-    emitter.line(`const ${output} = builder.cast(${convOut}, 'int32');`);
+    emitter.line(`const ${output}_w_scale = builder.constant({ dataType: 'float32', shape: [${wTargetShape.join(', ')}] }, new Float32Array(${wTargetShape.reduce((a, b) => a * b, 1)}).fill(1));`);
+    emitter.line(`const ${output}_dequant_w = builder.dequantizeLinear(${weight}, ${output}_w_scale, ${wZp});`);
+    emitter.line(`const ${output}_conv = builder.${webnnOp}(${dequantX}, ${output}_dequant_w${optsStr});`);
+    emitter.line(`const ${result} = builder.cast(${output}_conv, 'int32');`);
   } else {
-    emitter.line(`const ${output} = builder.${webnnOp}(${input}, ${weight}${optsStr});`);
+    emitter.line(`const ${result} = builder.${webnnOp}(${input}, ${weight}${optsStr});`);
   }
+
+  if (is1d) emitter.line(`const ${output} = builder.reshape(${result}, [${outputShape!.join(', ')}]);`);
 }
 
 registerOnnxOps(['Conv', 'ConvInteger', 'ConvTranspose'], emitConv);

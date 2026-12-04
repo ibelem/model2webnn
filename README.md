@@ -114,30 +114,40 @@ Bytes 8+    raw tensor data (concatenated, no padding)
 
 ## Operator coverage
 
-Operator implementations follow the [ORT WebNN Execution Provider](https://github.com/microsoft/onnxruntime/tree/main/onnxruntime/core/providers/webnn) 1:1 — same attribute defaults and edge-case handling.
+Operator implementations follow the [ORT WebNN Execution Provider](https://github.com/microsoft/onnxruntime/tree/main/onnxruntime/core/providers/webnn) 1:1 — same attribute defaults and edge-case handling. Every ONNX op in ORT's WebNN EP is covered. ONNX ops ORT does not support (the activation, trigonometric and a few other decompositions below) follow [onnx2webnn](https://github.com/rustnn/onnx2webnn). Deviations from ORT are marked with a `DEVIATION` comment in the source.
 
-### ONNX — 114 ops
+### ONNX — 135 ops
 
 <details>
 <summary>Simple ops (direct WebNN mapping)</summary>
 
-Abs, Add, And, ArgMax, ArgMin, AveragePool, BatchNormalization, Cast, Ceil, Clip, Concat, Conv, ConvInteger, ConvTranspose, Cos, CumSum, DepthToSpace, DequantizeLinear, Div, Dropout, DynamicQuantizeLinear, Elu, Equal, Erf, Exp, Expand, Flatten, Floor, Gather, GatherElements, GatherND, Gelu, Gemm, GlobalAveragePool, GlobalLpPool, GlobalMaxPool, Greater, GreaterOrEqual, GroupNormalization, HardSigmoid, HardSwish, Identity, InstanceNormalization, IsInf, IsNaN, LRN, LayerNormalization, LeakyRelu, Less, LessOrEqual, Log, LpPool, MatMul, MatMulInteger, Max, MaxPool, Mean, Min, Mul, Neg, Not, Or, PRelu, Pad, Pow, QuantizeLinear, Reciprocal, ReduceL1, ReduceL2, ReduceLogSum, ReduceLogSumExp, ReduceMax, ReduceMean, ReduceMin, ReduceProd, ReduceSum, ReduceSumSquare, Relu, Reshape, Resize, Round, ScatterElements, ScatterND, Shape, Sigmoid, Sign, SimplifiedLayerNormalization, Sin, SkipSimplifiedLayerNormalization, Slice, Softmax, Softplus, Softsign, SpaceToDepth, Split, Sqrt, Squeeze, Sub, Tan, Tanh, Tile, Transpose, Trilu, Unsqueeze, Where, Xor
+Abs, Add, And, ArgMax, ArgMin, AveragePool, BatchNormalization, Cast, Ceil, Clip, Concat, Conv, ConvTranspose, Cos, CumSum, DequantizeLinear, Div, Dropout, Elu, Equal, Erf, Exp, Expand, Flatten, Floor, Gather, GatherElements, GatherND, Gelu, Gemm, GlobalAveragePool, GlobalLpPool, GlobalMaxPool, Greater, GreaterOrEqual, HardSigmoid, HardSwish, Identity, InstanceNormalization, IsInf, IsNaN, LayerNormalization, LeakyRelu, Less, LessOrEqual, Log, LpPool, MatMul, Max, MaxPool, Min, Mul, Neg, Not, Or, Pad, Pow, PRelu, QuantizeLinear, Reciprocal, ReduceL1, ReduceL2, ReduceLogSum, ReduceLogSumExp, ReduceMax, ReduceMean, ReduceMin, ReduceProd, ReduceSum, ReduceSumSquare, Relu, Reshape, Resize, Round, ScatterElements, ScatterND, Shape, Sigmoid, Sign, Sin, Slice, Softmax, Softplus, Softsign, Split, Sqrt, Squeeze, Sub, Tan, Tanh, Tile, Transpose, Trilu, Unsqueeze, Where, Xor
 
 </details>
 
 <details>
 <summary>Composite ops (decomposed into WebNN primitives)</summary>
 
-| Op | Strategy |
-|----|----------|
-| `GroupQueryAttention` | split → rotary embed → KV-cache concat → group broadcast → scaled dot-product attention |
-| `MultiHeadAttention` | reshape → transpose → past-KV concat → scaled dot-product attention |
-| `RotaryEmbedding` | split → cos/sin element-wise multiply → concat |
-| `MatMulNBits` | uint4 dequantize → reshape → transpose → matmul |
-| `GatherBlockQuantized` | block dequantize → gather |
-| `LSTM` | `builder.lstm()` with bias splitting and initial-state handling |
-| `GRU` | `builder.gru()` with zrn layout and reset-after semantics |
-| `Einsum` | equation parsing → matmul / transpose / reshape |
+| Op | Strategy | Source |
+|----|----------|--------|
+| `GroupQueryAttention` | split → rotary embed → scatterND KV cache → group broadcast → causal mask → scaled dot-product attention (matmul / softmax) | ORT |
+| `MultiHeadAttention` | reshape → transpose → past-KV concat → scaled dot-product attention | ORT |
+| `RotaryEmbedding` | split → cos/sin gather → element-wise multiply with sign → add → concat | ORT |
+| `MatMulNBits` | uint4 / uint8 dequantize → reshape → (slice) → transpose → matmul | ORT |
+| `GatherBlockQuantized` | block dequantize → gather | ORT |
+| `LSTM` / `GRU` | `builder.lstm()` / `builder.gru()` with bias splitting, output remapping and initial-state handling | ORT |
+| `Einsum` | one input: reduceSum / transpose / diagonal (triangular); two inputs: reduceSum / transpose / reshape / matmul | ORT |
+| `GroupNormalization`, `GroupNorm`, `SkipGroupNorm` | reshape → `instanceNormalization` → reshape → mul / add (NHWC transposes, SiLU, skip add) | ORT |
+| `SimplifiedLayerNormalization`, `SkipSimplifiedLayerNormalization`, `RMSNormalization` | pow → reduceMean → add → sqrt → div → mul | ORT / onnx2webnn |
+| `SkipLayerNormalization` | add → `layerNormalization` | ORT |
+| `LpNormalization` | `reduceL1` / `reduceL2` → max → div | ORT |
+| `LRN` | pow → transpose → pad → `averagePool2d` → transpose → mul / add / pow / div | ORT |
+| `MatMulInteger`, `ConvInteger` | dequantize → matmul / conv2d → cast int32 | ORT |
+| `DynamicQuantizeLinear` | reduceMin / reduceMax → scale and zero point → `quantizeLinear` | ORT |
+| `DepthToSpace`, `SpaceToDepth` | reshape → transpose → reshape | ORT / ONNX spec |
+| `Gelu` with `approximate="tanh"` | tanh polynomial (float32 for float16 input) | webnn-graph |
+| `Sinh`, `Cosh`, `Asinh`, `Acosh`, `Atanh`, `Swish`, `Mish`, `Celu`, `Selu`, `ThresholdedRelu`, `Shrink` | element-wise decompositions | onnx2webnn |
+| `LogSoftmax`, `Hardmax`, `Sum`, `CastLike`, `Mod` | `reduceLogSumExp` + sub, `argMax` + equal, add chain, cast, div / floor / mul / sub | onnx2webnn |
 
 </details>
 
@@ -152,7 +162,7 @@ ABS, ADD, ADD_N, ARG_MAX, ARG_MIN, AVERAGE_POOL_2D, BATCH_MATMUL, BROADCAST_TO, 
 
 ### Unsupported ops
 
-When a model contains ops with no WebNN equivalent (e.g. `TopK`, `Mod`), the codegen:
+When a model contains ops with no WebNN equivalent (e.g. `TopK`), or a form of an op that cannot be lowered (for example a dynamic shape that must be static, or an attribute ORT rejects such as `Resize` `antialias`), the codegen:
 
 1. Marks those op outputs as **dead**
 2. Propagates dead state through all downstream ops automatically
@@ -220,7 +230,7 @@ src/
 │   └── tflite.ts     TFLite flatbuffers → GraphIR
 ├── operators/
 │   ├── registry.ts   format + opType → emitter dispatch
-│   ├── onnx/         Op builders, ported 1:1 from ORT WebNN provider
+│   ├── onnx/         Op builders, ported 1:1 from ORT WebNN provider (decomposed.ts: ops from onnx2webnn)
 │   └── tflite/       TFLite op builders
 ├── weights/packer.ts WGWT binary + manifest generation
 ├── codegen/
@@ -248,11 +258,12 @@ npm test         # vitest
 
 ### Adding an ONNX operator
 
-1. Find the C++ builder in `reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/`
-2. Port the logic to TypeScript in `src/operators/onnx/`
-3. Register: `registerOnnxOp('OpName', emitterFn)` or `registerOnnxOps([…], emitterFn)`
+1. Find the C++ builder in `reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/`. If ORT has none, port from `reference/rustnn/onnx2webnn/src/onnx/ops/` instead and say so in the file header.
+2. Port the logic to TypeScript in `src/operators/onnx/`, emitting only `builder.*` methods and options that exist in `reference/webnn-spec/webnn.idl.txt`. Shared helpers (rotary embedding, scaled dot-product attention, `emitConstant`, `staticShape`, `emitUnsupported`) live in `attention_helper.ts`.
+3. Register: `registerOnnxOp('OpName', emitterFn)` or `registerOnnxOps([…], emitterFn)`, and import the file from `src/operators/onnx/index.ts`.
+4. For forms that cannot be lowered, call `emitUnsupported(node, emitter, reason)` before emitting any code.
 
-The op is immediately available in the CLI, web UI, and library API.
+The op is immediately available in the CLI, web UI, and library API. See `.github/instructions/ops.instructions.md` for the full guidelines.
 
 ### Adding an output format
 
@@ -294,3 +305,4 @@ Devices: CPU, GPU, NPU via `MLDeviceType`.
 - [ONNX operator schemas](https://onnx.ai/onnx/operators/)
 - [TFLite built-in ops](https://github.com/google-ai-edge/LiteRT/blob/main/tflite/converter/schema/schema.fbs)
 - [WebNN Graph](https://github.com/rustnn/webnn-graph)
+- [onnx2webnn](https://github.com/rustnn/onnx2webnn) — reference for ONNX ops ORT's WebNN EP does not support

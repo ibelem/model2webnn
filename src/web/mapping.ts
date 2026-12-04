@@ -9,8 +9,8 @@ import { toJsVarName } from '../ir/graph.js';
 const onnxToWebnn: Record<string, string> = {
   // Activations
   Relu: 'relu', LeakyRelu: 'leakyRelu', Sigmoid: 'sigmoid', Tanh: 'tanh',
-  Elu: 'elu', Softmax: 'softmax', LogSoftmax: 'softmax + log', HardSigmoid: 'hardSigmoid',
-  HardSwish: 'hardSwish', Gelu: 'gelu', Selu: 'elu', Softsign: 'softsign', Softplus: 'softplus',
+  Elu: 'elu', Softmax: 'softmax', HardSigmoid: 'hardSigmoid',
+  HardSwish: 'hardSwish', Gelu: 'gelu', Softsign: 'softsign', Softplus: 'softplus',
   // Binary / element-wise
   Add: 'add', Sub: 'sub', Mul: 'mul', Div: 'div', Pow: 'pow',
   Min: 'min', Max: 'max', Mean: 'add + div (mean)', PRelu: 'prelu',
@@ -18,7 +18,11 @@ const onnxToWebnn: Record<string, string> = {
   Abs: 'abs', Neg: 'neg', Ceil: 'ceil', Floor: 'floor', Exp: 'exp', Log: 'log',
   Sqrt: 'sqrt', Reciprocal: 'reciprocal', Erf: 'erf', Identity: 'identity',
   Cast: 'cast', Sin: 'sin', Cos: 'cos', Tan: 'tan', Not: 'logicalNot', Sign: 'sign',
-  Round: 'roundEven (custom)',
+  Round: 'roundEven',
+  Sinh: 'exp + neg + sub + mul', Cosh: 'exp + neg + add + mul', Asinh: 'mul + add + sqrt + log', Acosh: 'mul + sub + sqrt + add + log',
+  Atanh: 'add + sub + div + log + mul', Swish: 'sigmoid + mul', Mish: 'softplus + tanh + mul', Celu: 'div + exp + sub + mul + where',
+  Selu: 'elu + mul', ThresholdedRelu: 'greater + where', Shrink: 'greater + lesser + where', LogSoftmax: 'reduceLogSumExp + sub',
+  Hardmax: 'argMax + equal + cast', Sum: 'add', CastLike: 'cast', Mod: 'div + floor + mul + sub', RMSNormalization: 'pow + reduceMean + sqrt + div + mul',
   IsInf: 'isInf (custom)', IsNaN: 'isNaN (custom)',
   // Logical
   Equal: 'equal', Greater: 'greater', GreaterOrEqual: 'greaterOrEqual',
@@ -30,8 +34,11 @@ const onnxToWebnn: Record<string, string> = {
   Gemm: 'gemm', MatMul: 'matmul', MatMulInteger: 'matmulInteger',
   // Normalization
   BatchNormalization: 'batchNormalization', LayerNormalization: 'layerNormalization',
-  InstanceNormalization: 'instanceNormalization', GroupNormalization: 'layerNormalization',
-  SimplifiedLayerNormalization: 'layerNormalization', SkipSimplifiedLayerNormalization: 'layerNormalization + add',
+  InstanceNormalization: 'instanceNormalization',
+  GroupNormalization: 'reshape + instanceNormalization + mul + add', GroupNorm: 'reshape + instanceNormalization + mul + add',
+  SkipGroupNorm: 'add + reshape + instanceNormalization + mul + add',
+  SimplifiedLayerNormalization: 'pow + reduceMean + sqrt + div + mul', SkipSimplifiedLayerNormalization: 'add + pow + reduceMean + sqrt + div + mul',
+  SkipLayerNormalization: 'add + layerNormalization', LpNormalization: 'reduceL1/reduceL2 + max + div',
   LRN: 'localResponseNormalization',
   // Pool
   AveragePool: 'averagePool2d', MaxPool: 'maxPool2d',

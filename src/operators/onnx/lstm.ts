@@ -1,4 +1,4 @@
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/lstm_op_builder.cc
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/lstm_op_builder.cc
 // ONNX LSTM → WebNN builder.lstm()
 
 import type { NodeIR } from '../../ir/graph.js';
@@ -26,7 +26,8 @@ function emitLSTM(node: NodeIR, emitter: CodeEmitter): void {
   // Activations
   const activations = node.attributes.activations as string[] | undefined;
   if (activations?.length) {
-    const mapped = activations.map((a) => `'${a.toLowerCase()}'`);
+    // ORT uses only the first 3 (forward-direction) activations
+    const mapped = activations.slice(0, 3).map((a) => `'${a.toLowerCase()}'`);
     opts.push(`activations: [${mapped.join(', ')}]`);
   }
 
@@ -34,7 +35,7 @@ function emitLSTM(node: NodeIR, emitter: CodeEmitter): void {
   opts.push(`layout: 'iofg'`);
 
   // Return sequence if output Y exists
-  const returnSequence = node.outputs.length > 2 && node.outputs[2] !== '';
+  const returnSequence = node.outputs.length > 0 && node.outputs[0] !== '';
   opts.push(`returnSequence: ${returnSequence}`);
 
   // Bias — split ONNX bias [num_dir, 8*hidden] into [bias, recurrentBias]
@@ -69,18 +70,18 @@ function emitLSTM(node: NodeIR, emitter: CodeEmitter): void {
   const resultVar = `${(output ?? 'lstm')}_result`;
   emitter.line(`const ${resultVar} = builder.lstm(${input}, ${weight}, ${recurrentWeight}, ${stepsVar}, ${hiddenSize}, { ${opts.join(', ')} });`);
 
-  // Map outputs: [Y_h, Y_c, Y] from WebNN → [Y, Y_h, Y_c] from ONNX
+  // WebNN returns [Y_h, Y_c, Y]; ONNX expects [Y, Y_h, Y_c]
   if (node.outputs.length > 0 && node.outputs[0] !== '') {
-    const yh = emitter.declare(node.outputs[0]);
-    emitter.line(`const ${yh} = ${resultVar}[0];`);
+    const y = emitter.declare(node.outputs[0]);
+    emitter.line(`const ${y} = ${resultVar}[2];`);
   }
   if (node.outputs.length > 1 && node.outputs[1] !== '') {
-    const yc = emitter.declare(node.outputs[1]);
-    emitter.line(`const ${yc} = ${resultVar}[1];`);
+    const yh = emitter.declare(node.outputs[1]);
+    emitter.line(`const ${yh} = ${resultVar}[0];`);
   }
   if (node.outputs.length > 2 && node.outputs[2] !== '') {
-    const y = emitter.declare(node.outputs[2]);
-    emitter.line(`const ${y} = ${resultVar}[2];`);
+    const yc = emitter.declare(node.outputs[2]);
+    emitter.line(`const ${yc} = ${resultVar}[1];`);
   }
 }
 

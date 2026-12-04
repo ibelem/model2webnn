@@ -1,4 +1,4 @@
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/unary_op_builder.cc
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/unary_op_builder.cc
 // 1:1 WebNN mapping for unary operations.
 
 import type { NodeIR } from '../../ir/graph.js';
@@ -20,7 +20,7 @@ function emitUnary(node: NodeIR, emitter: CodeEmitter): void {
     Log: 'log',
     Neg: 'neg',
     Reciprocal: 'reciprocal',
-    Round: 'round',
+    Round: 'roundEven',
     Sign: 'sign',
     Sin: 'sin',
     Sqrt: 'sqrt',

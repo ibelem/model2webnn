@@ -1,14 +1,14 @@
-# BKM: Handling WebNN-Unsupported Ops (TopK, Mod, etc.)
+# BKM: Handling WebNN-Unsupported Ops (TopK, etc.)
 
 ## Summary
 
-WebNN has no equivalents for several ONNX/TFLite operators such as `TopK` and `Mod`. ORT's WebNN backend also does not support these ops. The code generator uses a **dead-propagation** strategy: unsupported op outputs are marked "dead", all downstream ops that depend on dead tensors are automatically skipped, and the graph exports the last live "frontier" tensors instead of the original model outputs.
+WebNN has no equivalents for several ONNX/TFLite operators such as `TopK`. ORT's WebNN backend also does not support these ops. The code generator uses a **dead-propagation** strategy: unsupported op outputs are marked "dead", all downstream ops that depend on dead tensors are automatically skipped, and the graph exports the last live "frontier" tensors instead of the original model outputs.
 
 > **Note:** `Range` and `ConstantOfShape` have no `MLGraphBuilder` equivalent either, but they are handled by the **constant folding** pipeline — evaluated at build time into pre-computed constants and removed from the graph. They only hit the dead-propagation path in the rare case where their inputs cannot be statically resolved.
 
 ## Problem
 
-Models like YOLO use post-processing ops (NMS-style TopK filtering, index arithmetic with Range/Mod) that have no WebNN mapping. When these ops appeared in `yolo26n_int8.onnx`, the code generator originally emitted `undefined` for their outputs but still generated downstream ops like `builder.reshape(undefined, ...)`, causing:
+Models like YOLO use post-processing ops (NMS-style TopK filtering, index arithmetic with Range/Mod; `Mod` is now decomposed, `TopK` is not) that have no WebNN mapping. When these ops appeared in `yolo26n_int8.onnx`, the code generator originally emitted `undefined` for their outputs but still generated downstream ops like `builder.reshape(undefined, ...)`, causing:
 
 ```
 Error: Failed to execute 'reshape' on 'MLGraphBuilder': parameter 1 is not of type 'MLOperand'.
@@ -32,11 +32,13 @@ Error: Failed to execute 'dispatch' on 'MLContext': Invalid outputs: The number 
 |----|---------------|----------------------|-------|
 | TopK | No | No | Dead-propagated |
 | Range | No | No | Constant-folded when inputs are static; dead-propagated otherwise |
-| Mod | No | No | Dead-propagated |
+| Mod | No | No | Decomposed (`div` / `floor` / `mul` / `sub`) following onnx2webnn; no longer dead-propagated |
 
-Verified against `reference/webnn-spec/webnn.idl.txt` and `reference/microsoft/onnxruntime/core/providers/webnn/builders/op_builder_factory.cc`.
+Verified against `reference/webnn-spec/webnn.idl.txt` and `reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/op_builder_factory.cc`.
 
 ## Solution
+
+> **Also used for unsupported forms of supported ops.** An emitter that cannot lower a particular form (unknown or dynamic shape, an attribute ORT rejects such as `Resize` `antialias`, `GroupQueryAttention` with `head_sink`, ...) calls `emitUnsupported(node, emitter, reason)` from `src/operators/onnx/attention_helper.ts`. That emits a `// UNSUPPORTED: <op> — <reason>` comment and marks the outputs dead, so the same propagation below applies.
 
 Three coordinated changes in `src/codegen/javascript.ts` and `src/codegen/html.ts`:
 

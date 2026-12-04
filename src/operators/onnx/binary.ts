@@ -1,4 +1,4 @@
-// Ported from: reference/microsoft/onnxruntime/core/providers/webnn/builders/impl/binary_op_builder.cc
+// Ported from: reference/microsoft/onnxruntime/onnxruntime/core/providers/webnn/builders/impl/binary_op_builder.cc
 // 1:1 WebNN mapping for binary operations.
 
 import type { NodeIR } from '../../ir/graph.js';
