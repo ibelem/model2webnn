@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Model2WebNN - Convert ML Models to WebNN Code</title>
   <link rel="stylesheet" href="./style.css">
 </head>
@@ -93,7 +93,7 @@
                 stroke-linejoin="round" />
             </svg>
           </div>
-          <p class="upload-hint">Drop
+          <p class="upload-hint"><span class="drop-only">Drop</span><span class="tap-only">Choose</span>
             <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="currentColor"
               aria-hidden="true" style="vertical-align: -3px">
               <path
@@ -105,12 +105,12 @@
               <path fill="#ff6f00"
                 d="m61.55 128l-21.84-12.68V40.55L6.81 59.56l.08-28.32L61.55 0zM66.46 0v128l21.84-12.68V79.31l16.49 9.53l-.1-24.63l-16.39-9.36v-14.3l32.89 19.01l-.08-28.32z" />
             </svg>
-            <strong>.tflite</strong> here
+            <strong>.tflite</strong><span class="drop-only"> here</span>
           </p>
           <div class="upload-actions">
             <label class="btn btn-primary" for="fileInput">Browse Files</label>
             <input type="file" id="fileInput" accept=".onnx,.tflite" hidden>
-            <label class="btn btn-ghost" for="folderInput">Folder</label>
+            <label class="btn btn-ghost drop-only" for="folderInput">Folder</label>
             <input type="file" id="folderInput" webkitdirectory hidden>
           </div>
           <div class="upload-divider"><span>or</span></div>
@@ -172,6 +172,7 @@
                 stroke-linejoin="round" />
             </svg>
           </button>
+          <div class="tab-scroll">
           <div class="tab-group" data-label="Code">
             <button class="tab active" data-tab="js">JavaScript</button>
             <button class="tab" data-tab="html">HTML</button>
@@ -184,6 +185,7 @@
           </div>
           <div class="tab-group" data-label="Run">
             <button class="tab" data-tab="preview">Preview</button>
+          </div>
           </div>
           <div class="tab-bar-right" id="previewControls" style="display:none">
             <span class="preview-status" id="previewStatus"></span>

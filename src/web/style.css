@@ -35,6 +35,8 @@
 /* --- Reset --- */
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
+html { -webkit-text-size-adjust: 100%; }
+
 body {
   font-family: var(--font);
   background: var(--bg);
@@ -676,15 +678,6 @@ footer a:hover {
     flex-direction: column;
     gap: .25rem;
   }
-
-  .tab-bar {
-    gap: .125rem;
-  }
-
-  .tab {
-    padding: .2rem .5rem;
-    font-size: .75rem;
-  }
 }
 
 /* Pad / narrow tablet: stack header vertically */
@@ -1115,6 +1108,138 @@ footer a:hover {
 @keyframes progressIndeterminate {
   0%   { left: -30%; }
   100% { left: 100%; }
+}
+
+/* ================================================================
+   Tablet / phone / touch refinements
+   ================================================================ */
+.tap-only { display: none; }
+.tab-scroll { display: contents; }
+
+button, .btn, .tab, select, label.btn { touch-action: manipulation; }
+
+body {
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.status-banner, .warn-desc, .sub-card-desc { overflow-wrap: anywhere; }
+.card, .sidebar, .content, main { min-width: 0; }
+
+/* Phones & tablets in portrait: single stacked column */
+@media (max-width: 859px) {
+  main:not(.has-model) { max-width: 640px; }
+
+  /* Keep the uploader compact once a model is loaded so results sit higher */
+  main.has-model .upload-icon { display: none; }
+  main.has-model .upload-area { padding-top: 1rem; }
+
+  .panel, .editor-container { height: clamp(360px, 70dvh, 700px); }
+
+  /* Tabs scroll horizontally instead of wrapping into a ragged block */
+  .tab-scroll {
+    display: flex;
+    gap: .25rem;
+    flex: 1 1 0;
+    min-width: 0;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x proximity;
+    scrollbar-width: none;
+  }
+  .tab-scroll::-webkit-scrollbar { display: none; }
+  .tab-group { scroll-snap-align: start; }
+
+  .tab-bar-right {
+    flex: 1 0 100%;
+    margin-left: 0;
+    padding-top: .25rem;
+  }
+  .preview-status { white-space: normal; }
+  .preview-device-select { margin-left: auto; }
+
+  .tab { font-size: .85rem; padding: .4rem .75rem; }
+}
+
+/* Phones */
+@media (max-width: 600px) {
+  .download-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: .4rem;
+  }
+  .download-row .graph-info { grid-column: 1 / -1; }
+  .download-row #downloadAllBtn { grid-column: 1 / -1; }
+  .btn-download { padding-left: .25rem; padding-right: .25rem; }
+
+  .upload-actions .btn { flex: 1 1 auto; }
+
+  /* Weight Reader: tensor list above the data instead of a 220px side column */
+  #readerPanel {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(120px, 32%) minmax(0, 1fr);
+  }
+  .reader-sidebar {
+    border-right: none;
+    border-bottom: 1px solid rgba(0, 0, 0, .06);
+  }
+
+  /* Wide 10-column table: scroll sideways rather than crush the columns */
+  .mapping-table { min-width: 880px; }
+
+  footer .examples a {
+    width: min(100%, 22rem);
+    justify-content: flex-start;
+    padding: .35rem .6rem;
+  }
+}
+
+/* Short landscape screens: use the height we have */
+@media (max-height: 500px) and (orientation: landscape) {
+  .panel, .editor-container { height: max(260px, 80dvh); }
+}
+
+/* Touch input: no drag-and-drop, folder picking is unreliable, bigger targets */
+@media (hover: none) and (pointer: coarse) {
+  .drop-only { display: none; }
+  .tap-only { display: inline; }
+}
+
+@media (pointer: coarse) {
+  .btn, .btn-sm { min-height: 44px; padding-left: 1rem; padding-right: 1rem; }
+  .btn-download { padding-left: .5rem; padding-right: .5rem; }
+  .tab { min-height: 40px; }
+  .tab-expand-toggle { width: 44px; min-height: 44px; }
+
+  /* 16px avoids iOS zooming the page on focus */
+  .input, .preview-device-select, .free-dim-row input {
+    font-size: 16px;
+    min-height: 44px;
+  }
+  .free-dim-row input { width: 72px; min-height: 40px; }
+  .free-dim-row label { font-size: .85rem; }
+
+  .reader-sidebar-item { padding: .65rem .75rem; }
+  .tag-list li { padding: .3rem .5rem; }
+  footer a { padding: .35rem .25rem; }
+}
+
+/* Hover states would stick after a tap on touch screens */
+@media (hover: none) {
+  .btn-ghost:hover:not(:disabled) {
+    background: var(--bg);
+    color: var(--text);
+    box-shadow: var(--shadow-up-sm);
+  }
+  .card:hover { box-shadow: var(--shadow-up); border: 1px solid var(--gray); }
+  .left-section:hover, .status-banner:hover, .upload-area:hover {
+    box-shadow: var(--shadow-up);
+    border: 1px solid var(--gray);
+  }
+  footer a:hover { transform: none; }
+  .examples a:hover { background-color: transparent; color: rgba(255, 0, 129, 1); }
+  .examples a:hover svg path { fill: rgba(255, 0, 129, 1); }
 }
 
 /* --- Reduced motion --- */

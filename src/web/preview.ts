@@ -51,6 +51,11 @@ export function initPreview(result: ConvertResult): void {
       scrollBeyondLastLine: false,
       automaticLayout: true,
       wordWrap: 'on',
+      // Let touch/wheel scrolling pass to the page at the editor's edges
+      scrollbar: { alwaysConsumeMouseWheel: false },
+      ...(window.matchMedia('(max-width: 600px)').matches
+        ? { fontSize: 12, lineNumbers: 'off' as const, folding: false, glyphMargin: false, lineDecorationsWidth: 8 }
+        : {}),
     });
   } else {
     editor.setValue(result.code);
@@ -86,6 +91,7 @@ export function initPreview(result: ConvertResult): void {
     // Update active states
     newTabBar.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
     target.classList.add('active');
+    target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 
     showPanel(tab);
   });

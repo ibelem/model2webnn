@@ -40,6 +40,9 @@ function extractHfModelId(url: string): string | null {
   }
 }
 
+/** Stacked (phone/tablet) layouts: bring the result into view once per model. */
+let scrollToPreviewPending = false;
+
 async function handleModelLoaded(
   buffer: Uint8Array,
   fileName: string,
@@ -61,6 +64,8 @@ async function handleModelLoaded(
     document.getElementById('coverageWarning')!.style.display = 'none';
     document.getElementById('previewSection')!.style.display = 'none';
     document.getElementById('downloadSection')!.style.display = 'none';
+
+    scrollToPreviewPending = true;
 
     // Transition from centered upload to sidebar layout
     document.querySelector('main')!.classList.add('has-model');
@@ -244,6 +249,12 @@ async function runConversion(
     graphInfoEl.textContent = `${g.inputs.length} inputs · ${g.outputs.length} outputs · ${g.nodes.length} ops`;
 
     initPreview(result);
+
+    if (scrollToPreviewPending && window.matchMedia('(max-width: 859px)').matches) {
+      const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      previewSection.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+    }
+    scrollToPreviewPending = false;
 
     // Show download
     downloadSection.style.display = '';
