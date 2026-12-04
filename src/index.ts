@@ -142,11 +142,9 @@ export async function convert(
   // Reinterpret packed uint8 quantized constants (MatMulNBits, GatherBlockQuantized) as uint4.
   fixQuantizedConstants(graph);
 
-  // Pack weights into WGWT format
-  const packed = packWeights(graph.constants);
-
   // Generate code
-  const codegenOpts = { weightsFileName, manifestFileName };
+  const usedConstants = new Set<string>();
+  const codegenOpts = { weightsFileName, manifestFileName, usedConstants };
   let code: string;
   let html: string | undefined;
 
@@ -164,6 +162,12 @@ export async function convert(
       html = generateHtml(graph, { weightsFileName, manifestFileName, title });
       break;
   }
+
+  // Build-time-only constants (e.g. Reshape shape tensors) are not referenced by the generated code; keep them out of the weights.
+  graph.constants = graph.constants.filter((c) => usedConstants.has(c.name));
+
+  // Pack weights into WGWT format
+  const packed = packWeights(graph.constants);
 
   // Generate WebNN DSL
   const webnnDsl = generateWebnnDsl(graph);

@@ -36,7 +36,8 @@ Done (mock-tested for shapes/dtypes; `Einsum` also numerically against brute for
 
 Still open:
 
-- [ ] `helper.cc` / `base_op_builder.cc` — int64→int32 fallback when the context lacks int64, `HasSupportedInputs` data-type checks via `opSupportLimits()`.
+- [x] int64 on devices without int64 support (GPU): generated `buildGraph` checks `context.opSupportLimits()` and falls back to int32 for int64 inputs/constants/Cast targets/outputs (values clamped to int32); `buildGraph` returns `int64Supported`, and `main()` / the HTML harness use int32 tensors then. Verified with a Node mock context only, not real Chromium.
+- [ ] `helper.cc` / `base_op_builder.cc` — per-op `HasSupportedInputs` data-type checks via `opSupportLimits()` (only int64 is handled so far).
 - [ ] ConvInteger w_zero_point: ORT reshapes a 1-D per-channel zero point to `[1, C_out, 1, 1]` (looks like an ORT bug); we put it on axis 0 of OIHW.
 - [ ] Verify the new Conv/ConvTranspose/Resize/Einsum paths numerically in a real runtime, not just by shape.
 

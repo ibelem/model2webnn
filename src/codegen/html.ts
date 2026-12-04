@@ -161,14 +161,19 @@ async function run() {
     const buildElapsed = (performance.now() - buildStart).toFixed(2);
     console.log('Graph build: ' + buildElapsed + 'ms on ' + deviceType.toUpperCase());
 
+    // int64 falls back to int32 on devices without int64 support (e.g. GPU)
+    const asDevice = (info) => (info.dataType === 'int64' && !graph.int64Supported)
+      ? { dataType: 'int32', TypedArray: Int32Array } : info;
+
     // Create input tensors
     const inputs = {};
     for (const info of INPUT_INFO) {
-      const data = new info.TypedArray(info.size);
-      const isBigInt = info.dataType === 'int64' || info.dataType === 'uint64';
-      for (let i = 0; i < data.length; i++) data[i] = isBigInt ? BigInt(Math.floor(Math.random() * 100)) : Math.random() * 2 - 1;
+      const dev = asDevice(info);
+      const data = new dev.TypedArray(info.size);
+      const isBigInt = dev.TypedArray === BigInt64Array || dev.TypedArray === BigUint64Array;
+      for (let i = 0; i < data.length; i++) data[i] = isBigInt ? BigInt(Math.floor(Math.random() * 100)) : (info.dataType === 'int64' ? Math.floor(Math.random() * 100) : Math.random() * 2 - 1);
       const tensor = await context.createTensor({
-        dataType: info.dataType, shape: info.shape.map(d => typeof d === 'number' ? d : 1),
+        dataType: dev.dataType, shape: info.shape.map(d => typeof d === 'number' ? d : 1),
         writable: true
       });
       context.writeTensor(tensor, data);
@@ -179,7 +184,7 @@ async function run() {
     const outputs = {};
     for (const info of OUTPUT_INFO) {
       outputs[info.name] = await context.createTensor({
-        dataType: info.dataType, shape: graph.outputShapes[info.name],
+        dataType: asDevice(info).dataType, shape: graph.outputShapes[info.name],
         readable: true
       });
     }
@@ -192,7 +197,7 @@ async function run() {
     const results = {};
     for (const info of OUTPUT_INFO) {
       const buf = await context.readTensor(outputs[info.name]);
-      results[info.name] = new info.TypedArray(buf);
+      results[info.name] = new (asDevice(info).TypedArray)(buf);
     }
     const elapsed = (performance.now() - t0).toFixed(2);
 

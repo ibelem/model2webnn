@@ -15,6 +15,15 @@ export interface GenerateJsOptions {
   weightsFileName?: string; // default: "model.weights"
   manifestFileName?: string; // default: "model.manifest.json"
   includeWeightsLoader?: boolean; // default: true
+  // Out parameter: receives the names of constants that the generated code actually uses
+  usedConstants?: Set<string>;
+}
+
+// Internal options for the dead-code-elimination passes of generateJavaScriptFixed
+interface PassOptions extends GenerateJsOptions {
+  nodeRefs?: Map<NodeIR, Set<string>>; // out: tensors each node's emitter referenced
+  namedOutputNames?: string[]; // out: tensors exported by build()
+  liveNodes?: Set<NodeIR>; // in: only these nodes emit operations
 }
 
 /**
@@ -445,16 +454,44 @@ export function generateJavaScript(
   return lines.join('\n') + '\n';
 }
 
-// Fix the constant scoping issue — constants need to be declared with let before block assignments
+/**
+ * Generate JavaScript. Two passes: the first records which tensors each node references and which tensors are
+ * exported; the second drops nodes (and so their constants) that do not contribute to any exported tensor, such as
+ * leftover shape-computation chains whose result was resolved at build time.
+ */
 export function generateJavaScriptFixed(
   graph: GraphIR,
   options: GenerateJsOptions = {},
+): string {
+  const nodeRefs = new Map<NodeIR, Set<string>>();
+  const namedOutputNames: string[] = [];
+  generateJavaScriptPass(graph, { ...options, nodeRefs, namedOutputNames, usedConstants: new Set<string>() });
+
+  const needed = new Set<string>(namedOutputNames);
+  const liveNodes = new Set<NodeIR>();
+  for (let i = graph.nodes.length - 1; i >= 0; i--) {
+    const node = graph.nodes[i];
+    if (!node.outputs.some((o) => o !== '' && needed.has(o))) continue;
+    liveNodes.add(node);
+    for (const t of nodeRefs.get(node) ?? []) needed.add(t);
+  }
+  return generateJavaScriptPass(graph, { ...options, liveNodes });
+}
+
+function generateJavaScriptPass(
+  graph: GraphIR,
+  options: PassOptions = {},
 ): string {
   const {
     weightsFileName = 'model.weights',
     manifestFileName = 'model.manifest.json',
     includeWeightsLoader = true,
+    usedConstants = new Set<string>(),
+    nodeRefs,
+    namedOutputNames,
+    liveNodes,
   } = options;
+  let currentNode: NodeIR | null = null;
 
   const lines: string[] = [];
   const indent = '  ';
@@ -482,6 +519,20 @@ export function generateJavaScriptFixed(
   emit('async function buildGraph(context, weights) {');
   indentLevel++;
   emit('const builder = new MLGraphBuilder(context);');
+  emit('');
+  emit('// int64 is not supported by every WebNN device (e.g. GPU); fall back to int32 there, as ORT does.');
+  emit('const int64Supported = (() => {');
+  emit('  try {');
+  emit('    const limits = context.opSupportLimits();');
+  emit("    return [limits.input, limits.constant].every((l) => !l || !l.dataTypes || l.dataTypes.includes('int64'));");
+  emit('  } catch (e) {');
+  emit('    return true;');
+  emit('  }');
+  emit('})();');
+  emit("const I64 = int64Supported ? 'int64' : 'int32';");
+  emit('const clampI32 = (v) => Number(v > 2147483647n ? 2147483647n : v < -2147483648n ? -2147483648n : v);');
+  emit('const makeI64 = (values) => (int64Supported ? BigInt64Array.from(values, BigInt) : Int32Array.from(values, clampI32));');
+  emit('const readI64 = (buf) => makeI64(new BigInt64Array(buf));');
   emit('');
 
   // Track variables
@@ -515,9 +566,16 @@ export function generateJavaScriptFixed(
   }
 
   const emitterImpl: CodeEmitter = {
-    ref: (t: string) => getOrDeclare(t),
+    ref: (t: string) => {
+      if (constantNames.has(t)) usedConstants.add(t);
+      if (nodeRefs && currentNode) {
+        if (!nodeRefs.has(currentNode)) nodeRefs.set(currentNode, new Set());
+        nodeRefs.get(currentNode)!.add(t);
+      }
+      return getOrDeclare(t);
+    },
     declare: (t: string) => getOrDeclare(t),
-    line: (code: string) => emit(code),
+    line: (code: string) => emit(code.replace(/'int64'/g, 'I64').replace(/new BigInt64Array\(/g, 'makeI64(')),
     comment: (text: string) => emit(`// ${text}`),
     isConstant: (t: string) => constantNames.has(t),
     constantShape: (t: string) => {
@@ -553,33 +611,18 @@ export function generateJavaScriptFixed(
   for (const input of graph.inputs) {
     const varName = getOrDeclare(input.name);
     const shape = JSON.stringify(input.shape);
-    emit(`const ${varName} = builder.input('${input.name}', { dataType: '${input.dataType}', shape: ${shape} });`);
+    const inputType = input.dataType === 'int64' ? 'I64' : `'${input.dataType}'`;
+    emit(`const ${varName} = builder.input('${input.name}', { dataType: ${inputType}, shape: ${shape} });`);
   }
   emit('');
 
-  // --- Emit constants ---
-  if (graph.constants.length > 0) {
-    emit('// Constants (loaded from weights file)');
-    for (const c of graph.constants) {
-      // Skip empty tensors (e.g. ONNX Resize unused roi/scales with shape [0])
-      if (c.shape.some((d) => d === 0)) continue;
-      const varName = getOrDeclare(c.name);
-      const shape = JSON.stringify(c.shape.map((d) => (typeof d === 'number' ? d : 0)));
-      const typedArray = getTypedArrayName(c.dataType);
-      emit(`const ${varName} = (() => {`);
-      indentLevel++;
-      emit(`const sl = weights.getSlice('${escapeSingleQuotes(c.name)}');`);
-      emit(`const buf = weights.buffer.slice(sl.byteOffset, sl.byteOffset + sl.byteLength);`);
-      emit(`return builder.constant({ dataType: '${c.dataType}', shape: ${shape} }, new ${typedArray}(buf));`);
-      indentLevel--;
-      emit(`})();`);
-    }
-    emit('');
-  }
+  // Constants are emitted after the nodes, once it is known which ones are used.
+  const constantsInsertAt = lines.length;
 
   // --- Emit nodes ---
   emit('// Graph operations');
   for (const node of graph.nodes) {
+    currentNode = node;
     // Propagate dead state: if any input is dead, skip this op entirely
     const hasDead = node.inputs.some(
       (name) => name !== '' && emitterImpl.isDead(name),
@@ -597,7 +640,9 @@ export function generateJavaScriptFixed(
     }
 
     const opEmitter = getEmitter(graph.format, node.opType);
-    if (opEmitter) {
+    if (opEmitter && liveNodes && !liveNodes.has(node)) {
+      emit(`// ${node.opType} (unused — skipped)`);
+    } else if (opEmitter) {
       emit(`// ${node.opType}`);
       opEmitter(node, emitterImpl);
     } else {
@@ -613,6 +658,36 @@ export function generateJavaScriptFixed(
   }
   emit('');
 
+  // --- Emit constants (only those referenced by the emitted operations) ---
+  for (const o of graph.outputs) if (constantNames.has(o.name)) usedConstants.add(o.name);
+  {
+    const pad = indent.repeat(indentLevel);
+    const constantLines: string[] = [];
+    const used = graph.constants.filter((c) => usedConstants.has(c.name) && !c.shape.some((d) => d === 0));
+    if (used.length > 0) {
+      constantLines.push(`${pad}// Constants (loaded from weights file)`);
+      for (const c of used) {
+        const varName = getOrDeclare(c.name);
+        const shape = JSON.stringify(c.shape.map((d) => (typeof d === 'number' ? d : 0)));
+        constantLines.push(
+          `${pad}const ${varName} = (() => {`,
+          `${pad}${indent}const sl = weights.getSlice('${escapeSingleQuotes(c.name)}');`,
+          `${pad}${indent}const buf = weights.buffer.slice(sl.byteOffset, sl.byteOffset + sl.byteLength);`,
+          c.dataType === 'int64'
+            ? `${pad}${indent}return builder.constant({ dataType: I64, shape: ${shape} }, readI64(buf));`
+            : `${pad}${indent}return builder.constant({ dataType: '${c.dataType}', shape: ${shape} }, new ${getTypedArrayName(c.dataType)}(buf));`,
+          `${pad}})();`,
+        );
+      }
+      constantLines.push('');
+    }
+    const tailLines = lines.splice(constantsInsertAt, lines.length - constantsInsertAt);
+    for (const l of constantLines) lines.push(l);
+    for (const l of tailLines) lines.push(l);
+  }
+
+  currentNode = null;
+
   // --- Build graph ---
   emit('// Build graph');
   emit('const namedOutputs = {};');
@@ -621,6 +696,7 @@ export function generateJavaScriptFixed(
     for (const output of liveOutputs) {
       const varName = getOrDeclare(output.name);
       emit(`namedOutputs['${escapeSingleQuotes(output.name)}'] = ${varName};`);
+      namedOutputNames?.push(output.name);
     }
   } else {
     // All original outputs depend on unsupported ops — export frontier tensors instead
@@ -630,6 +706,7 @@ export function generateJavaScriptFixed(
     for (const name of frontier) {
       const varName = getOrDeclare(name);
       emit(`namedOutputs['${escapeSingleQuotes(name)}'] = ${varName};`);
+      namedOutputNames?.push(name);
     }
   }
   emit('// Capture actual output operand shapes (may differ from metadata for dynamic models)');
@@ -639,7 +716,7 @@ export function generateJavaScriptFixed(
   emit('outputShapes[name] = Array.from(operand.shape);');
   indentLevel--;
   emit('}');
-  emit('return { graph: await builder.build(namedOutputs), outputShapes };');
+  emit('return { graph: await builder.build(namedOutputs), outputShapes, int64Supported };');
   indentLevel--;
   emit('}');
   emit('');
@@ -719,8 +796,11 @@ function emitMainFunction(
     const numericShape = input.shape.map((d) => (typeof d === 'number' ? d : 1));
     const totalSize = numericShape.reduce((a, b) => a * b, 1);
     const vn = toJsVarName(input.name);
-    emit(`const inputData_${vn} = new ${typedArray}(${totalSize}); // ${JSON.stringify(input.shape)}`);
-    emit(`const inputTensor_${vn} = await context.createTensor({ dataType: '${input.dataType}', shape: ${JSON.stringify(numericShape)}, writable: true });`);
+    const isI64 = input.dataType === 'int64';
+    const arrayExpr = isI64 ? `graph.int64Supported ? new BigInt64Array(${totalSize}) : new Int32Array(${totalSize})` : `new ${typedArray}(${totalSize})`;
+    const typeExpr = isI64 ? "graph.int64Supported ? 'int64' : 'int32'" : `'${input.dataType}'`;
+    emit(`const inputData_${vn} = ${arrayExpr}; // ${JSON.stringify(input.shape)}`);
+    emit(`const inputTensor_${vn} = await context.createTensor({ dataType: ${typeExpr}, shape: ${JSON.stringify(numericShape)}, writable: true });`);
     emit(`context.writeTensor(inputTensor_${vn}, inputData_${vn});`);
   }
   emit('');
@@ -730,7 +810,8 @@ function emitMainFunction(
   for (const output of effectiveOutputs) {
     const vn = toJsVarName(output.name);
     const dt = effectiveOutputTypes.get(output.name) ?? output.dataType;
-    emit(`const outputTensor_${vn} = await context.createTensor({ dataType: '${dt}', shape: graph.outputShapes['${escapeSingleQuotes(output.name)}'], readable: true });`);
+    const outType = dt === 'int64' ? "graph.int64Supported ? 'int64' : 'int32'" : `'${dt}'`;
+    emit(`const outputTensor_${vn} = await context.createTensor({ dataType: ${outType}, shape: graph.outputShapes['${escapeSingleQuotes(output.name)}'], readable: true });`);
   }
   emit('');
   emit('const inputs = {');
@@ -754,7 +835,7 @@ function emitMainFunction(
   emit('// Read results');
   for (const output of effectiveOutputs) {
     const dt = effectiveOutputTypes.get(output.name) ?? output.dataType;
-    const typedArray = getTypedArrayName(dt);
+    const typedArray = dt === 'int64' ? '(graph.int64Supported ? BigInt64Array : Int32Array)' : getTypedArrayName(dt);
     const vn = toJsVarName(output.name);
     emit(`const result_${vn} = new ${typedArray}(await context.readTensor(outputTensor_${vn}));`);
   }
@@ -768,10 +849,8 @@ function emitMainFunction(
   emit('const t0 = performance.now();');
   emit('context.dispatch(graph.graph, inputs, outputs);');
   for (const output of effectiveOutputs) {
-    const dt = effectiveOutputTypes.get(output.name) ?? output.dataType;
-    const typedArray = getTypedArrayName(dt);
     const vn = toJsVarName(output.name);
-    emit(`new ${typedArray}(await context.readTensor(outputTensor_${vn}));`);
+    emit(`await context.readTensor(outputTensor_${vn});`);
   }
   emit('runTimes.push(performance.now() - t0);');
   dec();
