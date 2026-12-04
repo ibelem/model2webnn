@@ -165,7 +165,7 @@ function emitScatterElements(node: NodeIR, emitter: CodeEmitter): void {
   const updates = emitter.ref(node.inputs[2]);
   const output = emitter.declare(node.outputs[0]);
   const axis = (node.attributes.axis as number) ?? 0;
-  emitter.line(`const ${output} = builder.scatterElements(${input}, ${indices}, ${updates}, { axis: ${axis} });`);
+  emitter.line(`const ${output} = builder.scatterElements(${input}, fitIndices('scatterElements', ${indices}), ${updates}, { axis: ${axis} });`);
 }
 
 // scatternd_op_builder.cc
@@ -174,7 +174,7 @@ function emitScatterND(node: NodeIR, emitter: CodeEmitter): void {
   const indices = emitter.ref(node.inputs[1]);
   const updates = emitter.ref(node.inputs[2]);
   const output = emitter.declare(node.outputs[0]);
-  emitter.line(`const ${output} = builder.scatterND(${input}, ${indices}, ${updates});`);
+  emitter.line(`const ${output} = builder.scatterND(${input}, fitIndices('scatterND', ${indices}), ${updates});`);
 }
 
 // argmax_min_op_builder.cc

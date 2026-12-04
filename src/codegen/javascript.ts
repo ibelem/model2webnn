@@ -521,18 +521,23 @@ function generateJavaScriptPass(
   emit('const builder = new MLGraphBuilder(context);');
   emit('');
   emit('// int64 is not supported by every WebNN device (e.g. GPU); fall back to int32 there, as ORT does.');
-  emit('const int64Supported = (() => {');
+  emit('const opLimits = (() => {');
   emit('  try {');
-  emit('    const limits = context.opSupportLimits();');
-  emit("    return [limits.input, limits.constant].every((l) => !l || !l.dataTypes || l.dataTypes.includes('int64'));");
+  emit('    return context.opSupportLimits();');
   emit('  } catch (e) {');
-  emit('    return true;');
+  emit('    return {};');
   emit('  }');
   emit('})();');
+  emit("const int64Supported = [opLimits.input, opLimits.constant].every((l) => !l || !l.dataTypes || l.dataTypes.includes('int64'));");
   emit("const I64 = int64Supported ? 'int64' : 'int32';");
   emit('const clampI32 = (v) => Number(v > 2147483647n ? 2147483647n : v < -2147483648n ? -2147483648n : v);');
   emit('const makeI64 = (values) => (int64Supported ? BigInt64Array.from(values, BigInt) : Int32Array.from(values, clampI32));');
   emit('const readI64 = (buf) => makeI64(new BigInt64Array(buf));');
+  emit('// Some backends accept only int32 indices for an op; cast like ORT (CanFallbackInt64ToInt32).');
+  emit('const fitIndices = (op, indices) => {');
+  emit('  const types = opLimits[op] && opLimits[op].indices && opLimits[op].indices.dataTypes;');
+  emit("  return types && !types.includes(indices.dataType) && types.includes('int32') ? builder.cast(indices, 'int32') : indices;");
+  emit('};');
   emit('');
 
   // Track variables
